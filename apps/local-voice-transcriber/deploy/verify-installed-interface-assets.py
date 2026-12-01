@@ -6,7 +6,9 @@ from pathlib import Path
 
 import local_voice_transcriber
 
-INTERFACE_FILES = ("index.html", "app.js", "styles.css")
+INTERFACE_FILES = (
+    "index.html", "app.js", "styles.css", "analysis.js", "analysis.css", "kimi-settings.js",
+)
 
 
 def parse_arguments() -> argparse.Namespace:

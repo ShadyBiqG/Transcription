@@ -36,6 +36,10 @@ class SpeakerIdentityUnavailableError(VoiceDirectoryError):
     """Подпись совпала с недоступной или неоднозначной общей карточкой."""
 
 
+class SampleRevisionChangedError(VoiceDirectoryError):
+    """The owner changed the transcript while its reference sample was being prepared."""
+
+
 class VoiceIndexStateError(VoiceDirectoryError):
     """Нарушен порядок durable-операции с поколением индекса."""
 
@@ -518,6 +522,13 @@ class VoiceDirectoryRepository:
             raise VoiceProfileNotFoundError("Голосовой профиль не найден")
         return _to_shared_profile(row)
 
+    def active_profile_name_in_transaction(
+        self, connection: sqlite3.Connection, profile_id: str,
+    ) -> str:
+        """Keeps profile state and the editor decision in the same SQLite transaction."""
+        row = self._require_profile(connection, profile_id, allowed_states={ProfileState.ACTIVE})
+        return str(row["display_name"])
+
     def list_shared_profiles(
         self,
         *,
@@ -567,6 +578,7 @@ class VoiceDirectoryRepository:
         source_group_id: str | None = None,
         source_interval_id: str | None = None,
         retention_until: str | None = None,
+        expected_editor_revision_id: str | None = None,
     ) -> VoiceSampleEnrollment:
         """Фиксирует только явно подтверждённый sample и pending outbox-запись.
 
@@ -587,6 +599,17 @@ class VoiceDirectoryRepository:
         now = _utc_now()
         with self._transaction() as connection:
             self._require_profile(connection, profile_id, allowed_states={ProfileState.ACTIVE})
+            if expected_editor_revision_id is not None and connection.execute(
+                """
+                SELECT 1 FROM next_transcript_revisions AS revisions
+                JOIN next_revision_groups AS groups ON groups.revision_id = revisions.id
+                WHERE revisions.id = ? AND revisions.owner_id = ? AND revisions.is_current = 1
+                  AND groups.speaker_group_id = ? AND groups.profile_id = ?
+                  AND groups.merged_into_group_id IS NULL AND groups.assignment_status = 'confirmed'
+                """,
+                (expected_editor_revision_id, created_by, source_group_id, profile_id),
+            ).fetchone() is None:
+                raise SampleRevisionChangedError("Транскрипция изменилась во время записи образца")
             existing = connection.execute(
                 "SELECT * FROM next_voice_samples WHERE id = ?", (sample_id,)
             ).fetchone()

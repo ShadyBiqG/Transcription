@@ -1,5 +1,10 @@
 """Неизменяемое связывание ASR-отрезков с результатами диаризации."""
 
+from .community import (
+    CommunityDiarizationAdapter,
+    CommunityDiarizationEvidence,
+    CommunityDiarizationParameters,
+)
 from .mapping import DiarizationMapper
 from .models import (
     AsrSegmentReference,
@@ -7,6 +12,11 @@ from .models import (
     DiarizationLink,
     MappingPolicy,
     SegmentDiarizationMapping,
+)
+from .nemotron import (
+    NemotronDiarizationAdapter,
+    NemotronDiarizationEvidence,
+    NemotronDiarizationParameters,
 )
 from .sherpa import (
     DiarizationPackVerificationError,
@@ -18,6 +28,9 @@ from .sherpa import (
 
 __all__ = [
     "AsrSegmentReference",
+    "CommunityDiarizationAdapter",
+    "CommunityDiarizationEvidence",
+    "CommunityDiarizationParameters",
     "DiarizationInterval",
     "DiarizationLink",
     "DiarizationMapper",
@@ -26,6 +39,9 @@ __all__ = [
     "DiarizationRuntimeError",
     "LocalDiarizationPack",
     "MappingPolicy",
+    "NemotronDiarizationAdapter",
+    "NemotronDiarizationEvidence",
+    "NemotronDiarizationParameters",
     "SherpaDiarizationAdapter",
     "SegmentDiarizationMapping",
 ]

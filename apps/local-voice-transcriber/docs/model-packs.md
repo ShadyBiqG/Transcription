@@ -1,5 +1,30 @@
 # Локальные model packs
 
+## Кандидат качества WhisperX
+
+Помимо стандартного GigaAM поддерживается отдельный профиль `whisperx-turbo`:
+WhisperX 3.8.4, CTranslate2 Whisper large-v3-turbo, локальное русское выравнивание,
+pyannote VAD и NLTK punkt_tab. Поставка закреплена по revisions и SHA-256 в
+`deploy/whisperx-models.lock.json`; команда `deploy/install-whisperx-models.py`
+публикует отдельный `whisperx-pack.json` только после локальной загрузки runtime.
+Установка, A/B harness и Windows-wrapper описаны в [benchmark-local.md](benchmark-local.md).
+
+Manifest schema 1 дополнен полями `engine` (`onnx-asr` либо `whisperx`),
+`profile_id`, `alignment`, `tokenizer` и `vad_options` (`vad_onset`, `vad_offset`,
+`chunk_size`). Для WhisperX обязательны все четыре пакета, включая VAD. Обычная
+обработка использует локальные каталоги и не вызывает загрузчик моделей или NLTK.
+Дополнительные непроверенные файлы в каталогах WhisperX отклоняются. Звук читается
+из нормализованного PCM16 mono 16 kHz напрямую в память; декодер TorchCodec в этой
+цепочке не используется, в том числе при предупреждении о его FFmpeg DLL.
+
+Основной manifest задаётся через `NEXT_ASR_MANIFEST`; дополнительные разрешённые
+manifests — через `NEXT_ALLOWED_ASR_MANIFESTS` (через запятую, внутри model root).
+Все проходят preflight и имеют уникальные profile/ASR pack IDs и одинаковый voice
+pack. Один последовательный worker выбирает процессор по сохранённому ASR pack ID
+запуска. Удалённый из разрешённого списка профиль не заменяется другим молча.
+
+## Стандартная поставка
+
 Во время работы Transcription Next не загружает модели, веса или аудио из сети.
 Обычный Windows-установщик один раз доставляет проверенный набор в
 `NEXT_DATA_DIR/models`, сверяет каждый файл по SHA-256 и создаёт manifest

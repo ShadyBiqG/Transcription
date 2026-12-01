@@ -1,15 +1,21 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import wave
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from local_voice_transcriber.asr import AsrRecognition, AsrSegment
 from local_voice_transcriber.diarization import DiarizationInterval
 from local_voice_transcriber.jobs.media import FfmpegNormalizer, MediaNormalizationError
-from local_voice_transcriber.jobs.pipeline import AsrJobProcessor, JobCancelled
+from local_voice_transcriber.jobs.pipeline import (
+    AsrJobProcessor,
+    DiarizationEvidenceError,
+    JobCancelled,
+)
 from local_voice_transcriber.jobs.repository import JobRepository
 from local_voice_transcriber.voice.automatic_matching import AutomaticSpeakerGroupMatch
 from local_voice_transcriber.voice.models import (
@@ -67,6 +73,7 @@ class FakePublisher:
         *,
         diarization_intervals=(),
         voice_matches=(),
+        normalized_wav_path=None,
     ) -> None:
         assert self._repository.source_segments(run.id)
         self.calls.append((job.id, run.id))
@@ -102,6 +109,7 @@ class CapturingPublisher(FakePublisher):
         *,
         diarization_intervals=(),
         voice_matches=(),
+        normalized_wav_path=None,
     ) -> None:
         self.intervals = tuple(diarization_intervals)
         self.voice_matches = tuple(voice_matches)
@@ -110,6 +118,7 @@ class CapturingPublisher(FakePublisher):
             run,
             diarization_intervals=diarization_intervals,
             voice_matches=voice_matches,
+            normalized_wav_path=normalized_wav_path,
         )
 
 
@@ -205,6 +214,183 @@ def test_pipeline_passes_local_diarization_groups_to_publisher(tmp_path: Path) -
 
     assert diarizer.paths == [jobs_root / job.id / "runs" / run.id / "normalized.wav"]
     assert [item.speaker_group_id for item in publisher.intervals] == ["local-speaker:0"]
+    artifact = jobs_root / job.id / "runs" / run.id / "diarization-evidence.json"
+    evidence = json.loads(artifact.read_text())
+    assert evidence["assignment_timeline"] == "regular"
+    assert evidence["exclusive_intervals"] is None
+
+
+class DualTimelineDiarizer:
+    def __init__(self, engine="community-1", exclusive_policy=None, boundary_clamp_count=None):
+        self.engine = engine
+        self.exclusive_policy = exclusive_policy
+        self.boundary_clamp_count = boundary_clamp_count
+        self.regular = (
+            DiarizationInterval("regular-a", 0, 1000, "raw-a", "a"),
+            DiarizationInterval("overlap-b", 400, 700, "raw-b", "b"),
+        )
+        self.exclusive = (DiarizationInterval("exclusive-a", 0, 1000, "raw-a", "a"),)
+        self.last_result = None
+
+    def diarize(self, wav_path):
+        self.last_result = SimpleNamespace(
+            engine=self.engine, pack_id="community-local",
+            regular_intervals=self.regular, exclusive_intervals=self.exclusive,
+            exclusive_policy=self.exclusive_policy, boundary_clamp_count=self.boundary_clamp_count,
+        )
+        return self.exclusive
+
+
+class DualTimelinePublisher(FakePublisher):
+    def publish(self, job, run, *, diarization_intervals=(),
+                regular_diarization_intervals=(), voice_matches=(), normalized_wav_path=None):
+        self.exclusive = diarization_intervals
+        self.regular = regular_diarization_intervals
+        self.voice_matches = voice_matches
+        super().publish(job, run, diarization_intervals=diarization_intervals)
+
+
+class ObservingVoiceMatcher(FakeVoiceMatcher):
+    def match_groups(self, *, normalized_wav_path, intervals):
+        self.intervals = intervals
+        return super().match_groups(normalized_wav_path=normalized_wav_path, intervals=intervals)
+
+
+def test_dual_timeline_pipeline_keeps_private_regular_overlap_for_matching_and_exclusive_for_text(
+    tmp_path: Path,
+) -> None:
+    repository, jobs_root, job, run = claimed_run(tmp_path, "shared-wespeaker", packs={
+        "diarization_pack_id": "community-local", "diarization_engine": "community-1",
+        "diarization_device": "cpu", "diarization_preset": "v3-offline",
+        "unexpected_path": "C:/private/weights", "processing_config": {
+            "diarization_threads": 4, "diarization_num_speakers": 3,
+            "weights_path": "C:/private/weights",
+        },
+    })
+    diarizer = DualTimelineDiarizer()
+    publisher = DualTimelinePublisher(repository)
+    matcher = ObservingVoiceMatcher()
+    processor = AsrJobProcessor(
+        repository, FakeNormalizer(), FakeAsr(), jobs_root=jobs_root,
+        diarizer=diarizer, publisher=publisher, voice_matcher=matcher,
+    )
+    asyncio.run(processor.process(job, run, lambda: False))
+
+    assert matcher.intervals == diarizer.regular
+    assert publisher.regular == diarizer.regular
+    assert publisher.exclusive == diarizer.exclusive
+    artifact = jobs_root / job.id / "runs" / run.id / "diarization-evidence.json"
+    saved = artifact.read_bytes()
+    evidence = json.loads(saved)
+    assert evidence["assignment_timeline"] == "exclusive"
+    assert evidence["engine"] == "community-1"
+    assert evidence["pack_id"] == "community-local"
+    assert evidence["processing_snapshot"]["diarization_pack_id"] == "community-local"
+    assert evidence["processing_snapshot"]["diarization_device"] == "cpu"
+    assert evidence["processing_snapshot"]["processing_config"]["diarization_threads"] == 4
+    assert "C:/private" not in artifact.read_text()
+    assert len(evidence["regular_intervals"]) == 2
+    assert len(evidence["exclusive_intervals"]) == 1
+    assert evidence["regular_intervals"][1]["raw_speaker_label"] == "raw-b"
+    assert str(jobs_root) not in artifact.read_text()
+    assert "Тест" not in artifact.read_text()  # Evidence contains no ASR text.
+    diagnostics = repository.get_run(run.id).diagnostics_data
+    assert diagnostics["stages"]["publishing"]["local_speaker_group_count"] == 2
+
+    # Identical retry is harmless; nondeterministic/new evidence cannot overwrite the original.
+    asyncio.run(processor.process(job, run, lambda: False))
+    assert artifact.read_bytes() == saved
+    diarizer.regular = diarizer.regular[:1]
+    with pytest.raises(DiarizationEvidenceError, match="уже сохранён"):
+        asyncio.run(processor.process(job, run, lambda: False))
+    assert artifact.read_bytes() == saved
+    assert not list(artifact.parent.glob(".diarization-*.tmp"))
+
+
+def test_stale_dual_timeline_result_cannot_publish_or_train_other_run_evidence(tmp_path: Path):
+    repository, jobs_root, job, run = claimed_run(tmp_path)
+    diarizer = DualTimelineDiarizer()
+
+    def stale_diarize(wav_path):
+        diarizer.last_result = SimpleNamespace(
+            engine="community-1", pack_id="community-local",
+            regular_intervals=diarizer.regular, exclusive_intervals=(),
+        )
+        return diarizer.exclusive
+
+    diarizer.diarize = stale_diarize
+    publisher = DualTimelinePublisher(repository)
+    matcher = ObservingVoiceMatcher()
+    processor = AsrJobProcessor(
+        repository, FakeNormalizer(), FakeAsr(), jobs_root=jobs_root,
+        diarizer=diarizer, publisher=publisher, voice_matcher=matcher,
+    )
+    with pytest.raises(DiarizationEvidenceError, match="не соответствует"):
+        asyncio.run(processor.process(job, run, lambda: False))
+    assert publisher.calls == []
+    assert matcher.paths == []
+    assert repository.source_segments(run.id)[0]["raw_text"] == "Тест"
+    assert not (jobs_root / job.id / "runs" / run.id / "diarization-evidence.json").exists()
+
+
+def test_nemotron_evidence_preserves_derived_policy_and_boundary_adjustments(tmp_path: Path):
+    repository, jobs_root, job, run = claimed_run(tmp_path)
+    processor = AsrJobProcessor(
+        repository, FakeNormalizer(), FakeAsr(), jobs_root=jobs_root,
+        diarizer=DualTimelineDiarizer("nemotron-3", "derived_earliest_active_turn", 4),
+        publisher=DualTimelinePublisher(repository),
+    )
+    asyncio.run(processor.process(job, run, lambda: False))
+    artifact = jobs_root / job.id / "runs" / run.id / "diarization-evidence.json"
+    evidence = json.loads(artifact.read_text())
+    assert evidence["engine"] == "nemotron-3"
+    assert evidence["exclusive_policy"] == "derived_earliest_active_turn"
+    assert evidence["boundary_clamp_count"] == 4
+
+
+def test_diarization_pack_mismatch_is_rejected_without_conflating_voice_namespace(tmp_path):
+    repository, jobs_root, job, run = claimed_run(tmp_path, "shared-wespeaker", packs={
+        "diarization_pack_id": "another-diarization-pack",
+    })
+    processor = AsrJobProcessor(
+        repository, FakeNormalizer(), FakeAsr(), jobs_root=jobs_root,
+        diarizer=DualTimelineDiarizer(), publisher=DualTimelinePublisher(repository),
+    )
+    with pytest.raises(DiarizationEvidenceError, match="другому diarization pack"):
+        asyncio.run(processor.process(job, run, lambda: False))
+    assert not (jobs_root / job.id / "runs" / run.id / "diarization-evidence.json").exists()
+
+
+@pytest.mark.parametrize("cancel_after_asr", [False, True])
+def test_asr_text_survives_failed_or_cancelled_diarization_without_partial_revision(
+    tmp_path: Path, cancel_after_asr: bool
+) -> None:
+    repository, jobs_root, job, run = claimed_run(tmp_path)
+    publisher = FakePublisher(repository)
+    cancelled = False
+
+    class InterruptedDiarizer:
+        def diarize(self, wav_path: Path) -> tuple[DiarizationInterval, ...]:
+            nonlocal cancelled
+            # This is the slow phase: the owner can already read committed text,
+            # but no editable baseline has been created with provisional groups.
+            assert repository.source_segments(run.id)[0]["raw_text"] == "Тест"
+            assert publisher.calls == []
+            if cancel_after_asr:
+                cancelled = True
+                return ()
+            raise RuntimeError("Диаризатор недоступен")
+
+    processor = AsrJobProcessor(
+        repository, FakeNormalizer(), FakeAsr(), jobs_root=jobs_root,
+        publisher=publisher, diarizer=InterruptedDiarizer(),
+    )
+    expected_error = JobCancelled if cancel_after_asr else RuntimeError
+    with pytest.raises(expected_error):
+        asyncio.run(processor.process(job, run, lambda: cancelled))
+
+    assert repository.source_segments(run.id)[0]["raw_text"] == "Тест"
+    assert publisher.calls == []
 
 
 def test_pipeline_passes_safe_voice_match_to_publisher_after_diarization(tmp_path: Path) -> None:
@@ -290,7 +476,7 @@ def test_ffmpeg_normalizer_accepts_every_verified_upload_extension(
     assert destination.read_bytes() == b"RIFF"
 
 
-def claimed_run(tmp_path: Path):
+def claimed_run(tmp_path: Path, voice_pack_id=None, packs=None):
     jobs_root = tmp_path / "jobs"
     source = jobs_root / "job-1" / "source.webm"
     source.parent.mkdir(parents=True)
@@ -303,7 +489,10 @@ def claimed_run(tmp_path: Path):
         source_name="source.webm",
         source_path=str(source),
     )
-    repository.create_run(run_id="run-1", job_id="job-1", request_id="r1", asr_pack_id="asr-1")
+    repository.create_run(
+        run_id="run-1", job_id="job-1", request_id="r1", asr_pack_id="asr-1",
+        voice_pack_id=voice_pack_id, diagnostics_packs=packs,
+    )
     claimed = repository.claim_next_run(worker_id="worker", lease_seconds=60)
     assert claimed is not None
     return repository, jobs_root, *claimed

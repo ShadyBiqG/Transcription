@@ -9,7 +9,8 @@
   const state = {
     csrf: "", editor: null, user: null, generation: 0, editorGeneration: 0,
     jobsTimer: null, jobsGeneration: 0, jobs: [], pendingRuns: new Set(), authBusy: false,
-    uploadBusy: false,
+    uploadBusy: false, processingProfiles: [], defaultProfileId: null,
+    uploadProfileId: "", jobProfileSelections: new Map(), reprocessJob: null,
   };
   const byId = (id) => document.getElementById(id);
   const statusLabels = {
@@ -99,7 +100,17 @@
   }
 
   function clearEditor() {
+    state.editor?.analysisPanel?.destroy();
+    for (const { dialog, audio } of state.editor?.analysisDialogs || []) {
+      audio.pause();
+      if (dialog.open) dialog.close();
+      dialog.remove();
+    }
     state.editor = null;
+    byId("return-to-recording").hidden = true;
+    showRecordingSection("transcript");
+    updateReprocessAction();
+    byId("record-analysis-empty").hidden = false;
     state.editorGeneration += 1;
     const player = byId("audio-player");
     player.pause();
@@ -126,6 +137,7 @@
     byId("open-speakers-button").disabled = true;
     byId("speakers-dialog").close();
     byId("speaker-timeline-dialog").close();
+    byId("segment-speaker-dialog").close();
     byId("clean-draft-button").setAttribute("aria-pressed", "true");
     byId("raw-draft-button").setAttribute("aria-pressed", "false");
     byId("clean-draft-status").hidden = true;
@@ -135,14 +147,22 @@
 
   function clearSession(message = "Войдите или зарегистрируйтесь") {
     state.generation += 1;
+    globalThis.NextKimiSettings?.reset();
     state.csrf = "";
     state.user = null;
+    state.reprocessJob = null;
+    byId("reprocess-dialog").close();
     state.pendingRuns.clear();
     state.uploadBusy = false;
+    state.processingProfiles = [];
+    state.defaultProfileId = null;
+    state.uploadProfileId = "";
+    state.jobProfileSelections.clear();
+    fillProcessingProfiles(byId("upload-processing-profile"));
     state.jobs = [];
     clearTimeout(state.jobsTimer);
     clearEditor();
-    ["jobs-list", "vocabulary-list", "admin-users", "admin-overview"].forEach((id) => byId(id).replaceChildren());
+    ["jobs-list", "vocabulary-list", "admin-users", "admin-overview", "admin-models"].forEach((id) => byId(id).replaceChildren());
     ["login-form", "register-form", "upload-form", "vocabulary-form"].forEach((id) => byId(id).reset());
     document.querySelectorAll("#vocabulary-form button, #admin-retry-index").forEach((button) => { button.disabled = false; });
     updateSelectedMedia();
@@ -150,6 +170,7 @@
     byId("notice").hidden = true;
     byId("notice").textContent = "";
     byId("workspace").hidden = true;
+    byId("workspace-navigation").hidden = true;
     byId("auth-panel").hidden = false;
     document.querySelectorAll(".admin-only").forEach((item) => { item.hidden = true; });
     byId("add-recording-button").hidden = true;
@@ -215,6 +236,8 @@
 
   function activateView(name) {
     if (name === "admin" && state.user?.role !== "admin") name = "jobs";
+    const changingView = document.querySelector(".view.active")?.id !== name + "-view";
+    if (name !== "admin") globalThis.NextKimiSettings?.clearKey();
     document.querySelectorAll(".view").forEach((item) => {
       item.classList.toggle("active", item.id === name + "-view");
     });
@@ -225,6 +248,7 @@
       else item.removeAttribute("aria-current");
     });
     byId("workspace-menu").open = false;
+    if (changingView) globalThis.scrollTo?.(0, 0);
   }
 
   function csrfCookie() {
@@ -239,6 +263,7 @@
     state.csrf = csrf || state.csrf;
     byId("auth-panel").hidden = true;
     byId("workspace").hidden = false;
+    byId("workspace-navigation").hidden = false;
     byId("session-state").textContent = user.login + " · " + (user.role === "admin" ? "Администратор" : "Пользователь");
     document.querySelectorAll(".admin-only").forEach((item) => { item.hidden = user.role !== "admin"; });
     byId("add-recording-button").hidden = false;
@@ -266,7 +291,7 @@
 
   async function setDraftMode(mode) {
     const editor = state.editor;
-    if (!editor?.revision || !["clean", "raw"].includes(mode)) return;
+    if (!editor?.revision || editor.revision.preview || !["clean", "raw"].includes(mode)) return;
     if (editor.saving || editor.loading || hasEditorChanges(editor)) {
       notify("Сначала сохраните или отмените правки транскрипции.", true);
       return;
@@ -306,6 +331,11 @@
   function updateDraftStatus(editor = state.editor) {
     const status = byId("clean-draft-status");
     const view = editor?.transcriptView;
+    if (editor?.revision?.preview) {
+      status.textContent = "Предварительный текст ASR. Спикеры ещё не определены; редактор откроется после публикации результата.";
+      status.hidden = false;
+      return;
+    }
     if (!editor?.revision || !view) {
       status.hidden = true;
       return;
@@ -327,18 +357,18 @@
   }
 
   function editorChanges(editor = state.editor) {
-    if (!editor?.revision) return { segmentTexts: {}, groupUpdates: {}, speakerUpdates: {} };
+    if (!editor?.revision) return { segmentTexts: {}, groupUpdates: {}, speakerUpdates: {}, turnBoundaries: {} };
     const segmentTexts = {};
     const speakerUpdates = {};
     editor.revision.segments.forEach((segment) => {
       const draft = editor.segmentDrafts.get(segment.source_segment_id);
       if (draft !== undefined && draft !== segment.text) segmentTexts[segment.source_segment_id] = draft;
       const speakerDraft = editor.speakerDrafts.get(segment.source_segment_id);
-      if (speakerDraft !== undefined && speakerDraft !== effectiveGroupId(editor, segment)) {
-        speakerUpdates[segment.source_segment_id] = speakerDraft;
+      if (speakerDraft !== undefined && (speakerDraft || null) !== effectiveGroupId(editor, segment)) {
+        speakerUpdates[segment.source_segment_id] = speakerDraft || null;
       }
     });
-    return { segmentTexts, groupUpdates: {}, speakerUpdates };
+    return { segmentTexts, groupUpdates: {}, speakerUpdates, turnBoundaries: Object.fromEntries(editor.turnBoundaryDrafts || []) };
   }
 
   function hasIdentityDrafts(editor = state.editor) {
@@ -352,7 +382,7 @@
   function hasEditorChanges(editor = state.editor) {
     const changes = editorChanges(editor);
     return Boolean(Object.keys(changes.segmentTexts).length || Object.keys(changes.groupUpdates).length ||
-      Object.keys(changes.speakerUpdates).length ||
+      Object.keys(changes.speakerUpdates).length || Object.keys(changes.turnBoundaries).length ||
       hasIdentityDrafts(editor));
   }
 
@@ -373,7 +403,7 @@
 
   async function enterTranscriptEditor() {
     const editor = state.editor;
-    if (!editor?.revision || editor.saving || editor.loading) return;
+    if (!editor?.revision || editor.revision.preview || editor.saving || editor.loading) return;
     if (editor.draftMode === "raw") {
       await setDraftMode("clean");
       if (state.editor !== editor || editor.draftMode === "raw") {
@@ -389,6 +419,7 @@
     if (!editor || editor.saving) return;
     editor.segmentDrafts.clear();
     editor.speakerDrafts.clear();
+    editor.turnBoundaryDrafts?.clear();
     editor.identityDrafts.clear();
     byId("editor-conflict").hidden = true;
     setTranscriptMode(editor, "read");
@@ -442,6 +473,29 @@
       if (value === null || value === undefined || value === "") return;
       content.append(text("dt", label), text("dd", String(value)));
     };
+    add("Профиль", diagnostics.profile_id);
+    add("Движок", diagnostics.asr_engine);
+    add("Движок диаризации", diagnostics.diarization_engine);
+    add("Пакет диаризации", diagnostics.diarization_pack_id);
+    add("Устройство диаризации", diagnostics.diarization_device);
+    add("Режим диаризации", diagnostics.diarization_preset);
+    add("Правило перекрытий", diagnostics.diarization_exclusive_policy);
+    add("Устройство", diagnostics.device);
+    add("Вычисления", diagnostics.compute_type);
+    const configuration = diagnostics.processing_config || {};
+    [
+      ["Размер пакета ASR", "batch_size"], ["Потоки ASR", "threads"],
+      ["Длина фрагмента VAD, с", "chunk_size"], ["VAD onset", "vad_onset"],
+      ["VAD offset", "vad_offset"],
+      ["Потоки диаризации", "diarization_threads"],
+      ["Число спикеров", "diarization_num_speakers"],
+      ["Минимум спикеров", "diarization_min_speakers"],
+      ["Максимум спикеров", "diarization_max_speakers"],
+      ["Пакет сегментации", "diarization_segmentation_batch_size"],
+      ["Пакет голосового анализа", "diarization_embedding_batch_size"],
+    ].forEach(([label, key]) => {
+      if (Number.isFinite(configuration[key])) add(label, configuration[key]);
+    });
     add("Модель ASR", diagnostics.asr_model);
     add("Пакет ASR", diagnostics.asr_pack_id);
     add("Пакет VAD", diagnostics.vad_pack_id);
@@ -502,11 +556,29 @@
       if (run?.error_code) detail.append(text("small", "Ошибка: " + run.error_code));
       const actions = document.createElement("div");
       actions.className = "job-actions";
-      if (["uploaded", "failed", "cancelled", "stalled"].includes(job.status)) {
-        const start = text("button", state.pendingRuns.has(job.id) ? "Запуск…" : job.status === "uploaded" ? "Транскрибировать" : "Повторить обработку");
+      const menuPanel = document.createElement("div");
+      menuPanel.className = "job-overflow-panel";
+      if (job.status === "ready") {
+        const repeat = text("button", "Повторно обработать");
+        repeat.type = "button";
+        repeat.className = "secondary";
+        repeat.disabled = state.pendingRuns.has(job.id);
+        repeat.addEventListener("click", () => openReprocess(job));
+        actions.append(repeat);
+      } else if (job.status === "uploaded" || canReprocess(job)) {
+        const profileLabel = text("label", "Модель распознавания аудио");
+        profileLabel.className = "processing-profile-field";
+        const profile = document.createElement("select");
+        profile.setAttribute("aria-label", "Профиль обработки записи «" + job.source_name + "»");
+        fillProcessingProfiles(profile, state.jobProfileSelections.get(job.id));
+        profile.disabled = profile.disabled || state.pendingRuns.has(job.id);
+        profile.addEventListener("change", () => state.jobProfileSelections.set(job.id, profile.value));
+        profileLabel.append(profile);
+        actions.append(profileLabel);
+        const start = text("button", state.pendingRuns.has(job.id) ? "Запуск…" : job.status === "uploaded" ? "Транскрибировать" : "Повторно обработать");
         start.type = "button";
         start.disabled = state.pendingRuns.has(job.id);
-        start.addEventListener("click", () => startRun(job, start));
+        start.addEventListener("click", () => startRun(job, start, profile.value));
         actions.append(start);
       }
       const menu = document.createElement("details");
@@ -515,8 +587,6 @@
       menuToggle.setAttribute("aria-label", "Действия с записью «" + job.source_name + "»");
       menuToggle.title = "Дополнительные действия";
       menuToggle.textContent = "⋮";
-      const menuPanel = document.createElement("div");
-      menuPanel.className = "job-overflow-panel";
       const open = text("button", "Открыть транскрипцию");
       open.type = "button";
       open.className = "menu-item";
@@ -569,12 +639,52 @@
     });
   }
 
+  function fillProcessingProfiles(select, selectedId = "") {
+    select.replaceChildren();
+    if (!state.processingProfiles.length) {
+      const option = text("option", "Профиль сервера по умолчанию");
+      option.value = "";
+      select.append(option);
+      select.value = "";
+      select.disabled = true;
+      return;
+    }
+    state.processingProfiles.forEach((profile) => {
+      const option = text("option", profile.label + (profile.default ? " · по умолчанию" : ""));
+      option.value = profile.id;
+      select.append(option);
+    });
+    const preferred = selectedId || state.defaultProfileId;
+    select.value = state.processingProfiles.some((profile) => profile.id === preferred)
+      ? preferred : state.processingProfiles[0].id;
+    select.disabled = state.uploadBusy;
+  }
+
+  async function loadProcessingProfiles() {
+    try {
+      const result = await request("/processing-profiles");
+      state.processingProfiles = (Array.isArray(result.items) ? result.items : []).filter((profile) =>
+        profile.ready === true && /^[a-z0-9][a-z0-9_-]{0,63}$/.test(profile.id) &&
+        typeof profile.label === "string"
+      );
+      state.defaultProfileId = result.default_profile_id;
+    } catch (error) {
+      if (error instanceof StaleSessionError) throw error;
+      // Keep upload available even while no worker is ready; enqueue will explain
+      // the server state and the uploaded file remains private and retryable.
+      state.processingProfiles = [];
+      state.defaultProfileId = null;
+    }
+    fillProcessingProfiles(byId("upload-processing-profile"), state.uploadProfileId);
+  }
+
   async function loadJobs() {
     clearTimeout(state.jobsTimer);
     const generation = state.generation;
     const load = ++state.jobsGeneration;
     let failed = true;
     try {
+      await loadProcessingProfiles();
       const items = [];
       let cursor = null;
       const seen = new Set();
@@ -593,9 +703,14 @@
       const opened = state.editor;
       const current = items.find((job) => job.id === opened?.jobId);
       if (current) {
+        const previous = opened.job;
         opened.job = current;
         byId("editor-status").textContent = jobStatusText(current);
-        if (current.status === "ready" && !opened.revision && !opened.loading && !hasEditorChanges(opened)) {
+        updateReprocessAction();
+        const newResult = current.status === "ready" && current.current_run_id &&
+          current.current_run_id !== opened.revision?.revision?.job_run_id &&
+          (previous.status !== "ready" || previous.current_run_id !== current.current_run_id);
+        if ((!opened.revision || opened.revision.preview || newResult) && !opened.loading && !hasEditorChanges(opened)) {
           refreshEditor(opened).catch(showError);
         }
       }
@@ -603,32 +718,40 @@
       if (load === state.jobsGeneration && generation === state.generation &&
           (failed || state.jobs.some((job) => ["queued", "processing"].includes(job.status)) ||
            ["queued", "processing"].includes(state.editor?.job?.status) ||
-           (state.editor?.job?.status === "ready" && !state.editor.revision))) {
+           (state.editor?.job?.status === "ready" &&
+            (!state.editor.revision || state.editor.revision.preview)))) {
         state.jobsTimer = setTimeout(() => { loadJobs().catch(showError); }, 4000);
       }
     }
   }
 
-  async function enqueueRun(job) {
+  async function enqueueRun(job, profileId = "") {
+    if (profileId && !state.processingProfiles.some((profile) => profile.id === profileId)) {
+      throw new Error("Выбранный профиль больше недоступен. Обновите список и выберите разрешённый профиль.");
+    }
     const bytes = crypto.getRandomValues(new Uint8Array(16));
     const key = Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join("");
     await request("/jobs/" + encodeURIComponent(job.id) + "/runs", {
-      method: "POST", headers: { "Idempotency-Key": key },
+      method: "POST", headers: {
+        "Idempotency-Key": key, ...(profileId ? { "Content-Type": "application/json" } : {}),
+      },
+      ...(profileId ? { body: JSON.stringify({ profile_id: profileId }) } : {}),
     });
   }
 
-  async function startRun(job, button) {
+  async function startRun(job, button, profileId = "", onError = showError) {
     if (!state.user || state.pendingRuns.has(job.id)) return;
     const generation = state.generation;
     state.pendingRuns.add(job.id);
+    updateReprocessAction();
+    const idleLabel = button.textContent;
     button.disabled = true;
     button.textContent = "Запуск…";
     let started = false;
     let refreshFailed = false;
     try {
-      await enqueueRun(job);
+      await enqueueRun(job, profileId);
       started = true;
-      state.pendingRuns.delete(job.id);
       try {
         await loadJobs();
       } catch (error) {
@@ -640,15 +763,55 @@
         ? "Запись поставлена в очередь, но список не обновился. Нажмите «Обновить список»."
         : "Запись поставлена в очередь транскрибации.", refreshFailed);
     } catch (error) {
-      showError(error);
+      onError(error);
     } finally {
       if (generation === state.generation) {
         state.pendingRuns.delete(job.id);
+        updateReprocessAction();
         button.disabled = started;
-        button.textContent = started ? "В очереди · обновите список" :
-          job.status === "uploaded" ? "Транскрибировать" : "Повторить обработку";
+        button.textContent = started ? "В очереди" : idleLabel;
       }
     }
+    return started && generation === state.generation;
+  }
+
+  function canReprocess(job) {
+    return ["ready", "failed", "cancelled", "stalled"].includes(job?.status);
+  }
+
+  function updateReprocessAction() {
+    const job = state.editor?.job;
+    const button = byId("editor-reprocess-button");
+    button.hidden = !canReprocess(job);
+    button.disabled = !job || state.pendingRuns.has(job.id);
+  }
+
+  function openReprocess(job) {
+    const current = state.jobs.find((item) => item.id === job?.id) || job;
+    if (!state.user || !canReprocess(current) || state.pendingRuns.has(current.id)) return;
+    state.reprocessJob = current;
+    byId("reprocess-recording").textContent = current.source_name;
+    fillProcessingProfiles(byId("reprocess-profile"), state.jobProfileSelections.get(current.id));
+    const submit = byId("submit-reprocess");
+    submit.textContent = "Запустить обработку";
+    submit.disabled = false;
+    byId("reprocess-error").hidden = true;
+    byId("reprocess-dialog").showModal();
+  }
+
+  async function submitReprocess(event) {
+    event.preventDefault();
+    const job = state.reprocessJob;
+    if (!job) return;
+    const profileId = byId("reprocess-profile").value;
+    const errorLine = byId("reprocess-error");
+    errorLine.hidden = true;
+    const started = await startRun(job, byId("submit-reprocess"), profileId, (error) => {
+      if (state.reprocessJob !== job) return;
+      errorLine.textContent = error.message;
+      errorLine.hidden = false;
+    });
+    if (started && state.reprocessJob === job) byId("reprocess-dialog").close();
   }
 
   async function loadVocabulary() {
@@ -661,11 +824,63 @@
   async function loadAdmin() {
     const generation = state.generation;
     if (state.user?.role !== "admin") return;
-    const [overview, users] = await Promise.all([request("/admin/overview"), request("/admin/users")]);
+    const [overview, users, processing] = await Promise.all([
+      request("/admin/overview"), request("/admin/users"), request("/admin/processing"),
+      globalThis.NextKimiSettings?.load(request, () => {
+        state.editor?.analysisPanel?.reloadProfiles({ preferKimi: true });
+      }),
+    ]);
     requireGeneration(generation);
     if (state.user?.role !== "admin") return;
     renderAdminOverview(overview);
     renderAdminUsers(users.items || []);
+    renderProcessing(processing);
+  }
+
+  function openKimiSettings() {
+    if (state.user?.role !== "admin") return;
+    byId("return-to-recording").hidden = !state.editor;
+    activateView("admin");
+    byId("kimi-settings-card").scrollIntoView({ block: "start" });
+    byId("kimi-settings-title").focus({ preventScroll: true });
+    loadAdmin().catch(showError);
+  }
+
+  function renderProcessing(data) {
+    const container = byId("admin-models");
+    container.replaceChildren();
+    container.append(text("p", "Профиль по умолчанию: " +
+      (data.default_profile_id || data.active_profile || "не настроен") +
+      " · " + (data.ready ? "готов" : "недоступен")));
+    appendProcessingInventory(container, data);
+    (data.profiles || []).forEach((profile) => {
+      const inventory = data.profile_inventories?.[profile.id];
+      if (!inventory || profile.id === data.active_profile) return;
+      const details = document.createElement("details");
+      details.append(text("summary", "Разрешённый профиль: " + (profile.label || profile.id) +
+        " · " + profile.id + " · " + (profile.ready ? "готов" : "недоступен")));
+      appendProcessingInventory(details, inventory);
+      container.append(details);
+    });
+  }
+
+  function appendProcessingInventory(container, data) {
+    const runtime = data.runtime || {};
+    container.append(text("p", "Устройство: " + (runtime.effective_device || runtime.requested_device || "—") +
+      " · Вычисления: " + (runtime.effective_compute_type || runtime.requested_compute_type || "—") +
+      " · Пакет: " + (runtime.batch_size ?? "—") + " · Потоки: " + (runtime.threads ?? "—")));
+    const vad = data.vad;
+    if (vad) container.append(text("p", "VAD: " + (vad.model || "нет") + " · " +
+      (vad.parameters ? JSON.stringify(vad.parameters) : "параметры установленного движка")));
+    const versions = Object.entries(data.packages || {}).map(([name, value]) => name + ": " + (value || "не установлен"));
+    container.append(text("p", versions.join(" · ")));
+    (data.packs || []).forEach((pack) => {
+      const details = document.createElement("details");
+      details.append(text("summary", pack.role + " · " + pack.pack_id + " · " +
+        (pack.verified_at_startup ? "проверен при запуске" : "не готов")));
+      (pack.files || []).forEach((file) => details.append(text("p", file.name + " · SHA-256 " + file.sha256)));
+      container.append(details);
+    });
   }
 
   function renderAdminOverview(overview) {
@@ -735,7 +950,7 @@
   }
 
   function effectiveGroupId(editor, segment) {
-    let groupId = segment.primary_group_id || segment.speaker_group_ids?.[0] || null;
+    let groupId = segment.primary_group_id || null;
     const visited = new Set();
     while (groupId && !visited.has(groupId)) {
       visited.add(groupId);
@@ -747,7 +962,7 @@
   }
 
   function groupNumber(editor, groupId) {
-    const index = visibleGroups(editor).findIndex((group) => group.speaker_group_id === groupId);
+    const index = editor.revision.groups.findIndex((group) => group.speaker_group_id === groupId);
     return index >= 0 ? index + 1 : null;
   }
 
@@ -756,7 +971,9 @@
   }
 
   function groupLabel(editor, groupId) {
+    if (!groupId) return "Неизвестный спикер";
     const saved = groupId ? editor.groupById.get(groupId)?.label?.trim() : "";
+    if (saved && Array.isArray(editor.revision.turns)) return saved;
     if (saved && !isGenericGroupLabel(saved)) return saved;
     const number = groupNumber(editor, groupId);
     return number ? "Спикер " + number : "Спикер без подписи";
@@ -796,6 +1013,18 @@
     });
   }
 
+  function enrollmentSample(editor, groupId) {
+    return groupSegments(editor, groupId).find((segment) => {
+      const timing = editor.timingBySegment.get(segment.source_segment_id);
+      if (!timing || segment.requires_review || (segment.speaker_group_ids?.length || 0) > 1 ||
+          (segment.raw_asr_segment_id != null && segment.timing_source !== "word_alignment")) return false;
+      const duration = timing.end_ms - timing.start_ms;
+      if (duration < 1000) return false;
+      return !Array.isArray(segment.speech_spans) ||
+        segment.speech_spans.reduce((total, [start, end]) => total + end - start, 0) >= duration * .7;
+    });
+  }
+
   function openSpeakers(editor = state.editor, groupId = null) {
     if (!editor?.revision) return;
     const groups = visibleGroups(editor);
@@ -830,6 +1059,15 @@
     if (!dialog.open) dialog.showModal();
   }
 
+  function openUnknownSpeakerTimeline(editor) {
+    if (!editor?.revision || editor.revision.preview) return;
+    editor.timelineGroupId = "__unassigned__";
+    byId("speakers-dialog").close();
+    renderSpeakerTimeline();
+    const dialog = byId("speaker-timeline-dialog");
+    if (!dialog.open) dialog.showModal();
+  }
+
   function closeSpeakerTimeline({ reopenSpeakers = false } = {}) {
     stopSamplePlayback();
     byId("speaker-timeline-dialog").close();
@@ -858,6 +1096,136 @@
     seek(timing.start_ms);
   }
 
+  async function openSegmentSpeaker(segmentIds) {
+    const editor = state.editor;
+    if (!editor?.revision || editor.revision.preview || editor.loading || editor.saving) return;
+    if (editor.mode === "edit" || hasEditorChanges(editor)) {
+      notify("Сначала сохраните или отмените правки транскрипции.", true);
+      return;
+    }
+    if (editor.draftMode === "raw") {
+      await setDraftMode("clean");
+      if (state.editor !== editor || editor.draftMode === "raw") {
+        notify("Для изменения спикера нужен чистый черновик. Дословный оригинал остаётся неизменным.", true);
+        return;
+      }
+    }
+    const ids = segmentIds.filter((id) => editor.revision.segments.some(
+      (segment) => segment.source_segment_id === id
+    ));
+    if (!ids.length) return;
+    editor.segmentAssignment = {
+      segmentIds: ids, expectedRevision: editor.revision.revision.number,
+    };
+    const source = byId("segment-speaker-source");
+    source.replaceChildren();
+    if (ids.length > 1) {
+      const placeholder = text("option", "Выберите одну реплику из блока");
+      placeholder.value = "";
+      placeholder.disabled = true;
+      source.append(placeholder);
+    }
+    ids.forEach((id) => {
+      const segment = editor.revision.segments.find((item) => item.source_segment_id === id);
+      const timing = editor.timingBySegment.get(id);
+      const excerpt = segment.text.trim().replace(/\s+/gu, " ");
+      const option = text("option", (timing
+        ? (timing.timing_source === "asr_segment" ? "≈ " : "") + formatTime(timing.start_ms)
+        : "Без таймкода") +
+        " · " + (excerpt.length > 100 ? excerpt.slice(0, 97) + "…" : excerpt || "Пустая реплика"));
+      option.value = id;
+      source.append(option);
+    });
+    source.value = ids.length === 1 ? ids[0] : "";
+    const target = byId("segment-speaker-target");
+    target.replaceChildren();
+    const unknown = text("option", "Неизвестный спикер");
+    unknown.value = "";
+    target.append(unknown);
+    visibleGroups(editor).forEach((group) => {
+      const count = groupSegments(editor, group.speaker_group_id).length;
+      const option = text("option", groupDisplayLabel(editor, group.speaker_group_id) + " · реплик: " + count);
+      option.value = group.speaker_group_id;
+      target.append(option);
+    });
+    byId("segment-speaker-error").hidden = true;
+    byId("segment-speaker-reload").hidden = true;
+    updateSegmentSpeakerSelection();
+    const dialog = byId("segment-speaker-dialog");
+    if (!dialog.open) dialog.showModal();
+  }
+
+  function updateSegmentSpeakerSelection() {
+    const editor = state.editor;
+    const id = byId("segment-speaker-source").value;
+    const segment = editor?.revision?.segments.find((item) => item.source_segment_id === id);
+    const target = byId("segment-speaker-target");
+    target.value = segment ? effectiveGroupId(editor, segment) || "" : "";
+    target.disabled = !segment;
+    byId("segment-speaker-preview").textContent = segment?.text || "Выберите реплику. Изменится только её спикер.";
+    byId("segment-speaker-play").disabled = !segment || !editor.timingBySegment.has(id);
+    updateSegmentSpeakerSave();
+  }
+
+  function updateSegmentSpeakerSave() {
+    const editor = state.editor;
+    const id = byId("segment-speaker-source").value;
+    const segment = editor?.revision?.segments.find((item) => item.source_segment_id === id);
+    const original = segment ? effectiveGroupId(editor, segment) || "" : "";
+    byId("save-segment-speaker").disabled = !segment || editor.saving ||
+      byId("segment-speaker-target").value === original;
+  }
+
+  function closeSegmentSpeaker() {
+    if (state.editor?.saving) return;
+    stopSamplePlayback();
+    byId("segment-speaker-dialog").close();
+    if (state.editor) state.editor.segmentAssignment = null;
+  }
+
+  async function saveSegmentSpeaker() {
+    const editor = state.editor;
+    const assignment = editor?.segmentAssignment;
+    const id = byId("segment-speaker-source").value;
+    const targetId = byId("segment-speaker-target").value;
+    if (!assignment || editor.saving || byId("save-segment-speaker").disabled ||
+        !assignment.segmentIds.includes(id)) return;
+    if (targetId && !visibleGroups(editor).some((group) => group.speaker_group_id === targetId)) return;
+    setEditorBusy(editor, true);
+    ["segment-speaker-source", "segment-speaker-target", "save-segment-speaker", "close-segment-speaker"].forEach((control) => {
+      byId(control).disabled = true;
+    });
+    try {
+      const revision = await request("/jobs/" + encodeURIComponent(editor.jobId) + "/transcript/segments/" +
+        encodeURIComponent(id) + "/speaker", {
+        method: "PUT", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ speaker_group_id: targetId || null, expected_revision_number: assignment.expectedRevision }),
+      });
+      if (state.editor !== editor) return;
+      applyEditorRevision(editor, revision);
+      editor.segmentAssignment = null;
+      byId("segment-speaker-dialog").close();
+      renderSpeakerPanel();
+      renderSpeakerTimeline();
+      renderTranscript();
+      notify("Спикер выбранной реплики сохранён в новой ревизии.");
+    } catch (error) {
+      if (error instanceof StaleSessionError || state.editor !== editor) return;
+      const message = byId("segment-speaker-error");
+      message.textContent = error.message;
+      message.hidden = false;
+      byId("segment-speaker-reload").hidden = error.status !== 409;
+    } finally {
+      if (state.editor === editor) {
+        setEditorBusy(editor, false);
+        byId("segment-speaker-source").disabled = false;
+        byId("segment-speaker-target").disabled = false;
+        byId("close-segment-speaker").disabled = false;
+        updateSegmentSpeakerSave();
+      }
+    }
+  }
+
   function renderTranscript() {
     const list = byId("transcript-list");
     list.replaceChildren();
@@ -868,7 +1236,17 @@
     }
     let turn = null;
     const turns = [];
-    editor.revision.segments.forEach((segment) => {
+    const canonical = Array.isArray(editor.revision.turns);
+    if (canonical) {
+      const bySourceId = new Map(editor.revision.segments.map((part) => [part.source_segment_id, part]));
+      editor.revision.turns.forEach((item) => {
+        const segments = item.source_segment_ids.map((id) => bySourceId.get(id)).filter(Boolean);
+        if (segments.length) turns.push({
+          groupId: item.speaker_group_id, label: item.label, segments,
+          separate: item.requires_review, start: item.start_ms, end: item.end_ms,
+        });
+      });
+    } else editor.revision.segments.forEach((segment) => {
       const groupId = effectiveGroupId(editor, segment);
       const separate = segment.requires_review || (segment.speaker_group_ids?.length || 0) > 1;
       const hiddenByCleaning = editor.mode !== "edit" && editor.draftMode === "clean" &&
@@ -878,34 +1256,39 @@
       const previous = turn?.segments.at(-1);
       const previousTiming = previous && editor.timingBySegment.get(previous.source_segment_id);
       const gap = timing && previousTiming ? timing.start_ms - previousTiming.end_ms : Infinity;
-      if (editor.mode === "edit" || !turn || turn.groupId !== groupId || turn.separate || separate ||
+      if (editor.mode === "edit" || !turn || !groupId || turn.groupId !== groupId || turn.separate || separate ||
           gap < 0 || gap > 1500) {
         turn = { groupId, separate, segments: [] };
         turns.push(turn);
       }
       turn.segments.push(segment);
     });
-    turns.forEach((currentTurn) => {
+    if (canonical && !turns.length && editor.mode !== "edit") {
+      list.append(text("p", "Речь в записи не обнаружена."));
+    }
+    turns.forEach((currentTurn, turnIndex) => {
       const first = currentTurn.segments[0];
       const timing = editor.timingBySegment.get(first.source_segment_id);
       const last = currentTurn.segments.at(-1);
       const ending = editor.timingBySegment.get(last.source_segment_id);
+      const start = canonical ? currentTurn.start : timing?.start_ms;
+      const end = canonical ? currentTurn.end : ending?.end_ms ?? timing?.end_ms;
       const row = document.createElement("article");
       row.className = "transcript-turn";
       row.dataset.groupId = currentTurn.groupId || "";
       if (currentTurn.separate) row.classList.add("requires-review");
       if (byId("speakers-dialog").open && editor.selectedGroupId === currentTurn.groupId) row.classList.add("speaker-selected");
-      const timeLabel = timing
-        ? formatTime(timing.start_ms) + "–" + formatTime(ending?.end_ms ?? timing.end_ms)
+      const timeLabel = Number.isInteger(start)
+        ? formatTime(start) + "–" + formatTime(end ?? start)
         : "—";
       const seekButton = text("button", timeLabel);
       seekButton.type = "button";
       seekButton.className = "timestamp";
-      seekButton.disabled = !timing;
-      if (timing) {
+      seekButton.disabled = !Number.isInteger(start);
+      if (Number.isInteger(start)) {
         seekButton.addEventListener("click", () => {
           stopSamplePlayback();
-          seek(timing.start_ms);
+          seek(start);
         });
       }
       const body = document.createElement("div");
@@ -918,6 +1301,11 @@
         const selector = document.createElement("select");
         selector.className = "turn-speaker-select";
         selector.setAttribute("aria-label", "Спикер реплики " + (timing ? formatTime(timing.start_ms) : "без таймкода"));
+        if (canonical) {
+          const unknown = text("option", "Неизвестный спикер");
+          unknown.value = "";
+          selector.append(unknown);
+        }
         visibleGroups(editor).forEach((group) => {
           const option = text("option", groupDisplayLabel(editor, group.speaker_group_id));
           option.value = group.speaker_group_id;
@@ -925,38 +1313,71 @@
         });
         selector.value = editor.speakerDrafts.get(segment.source_segment_id) ?? currentTurn.groupId ?? "";
         selector.addEventListener("change", () => {
-          editor.speakerDrafts.set(segment.source_segment_id, selector.value);
+          currentTurn.segments.forEach((part) => editor.speakerDrafts.set(part.source_segment_id, selector.value));
         });
         speakerField.append(selector);
         body.append(speakerField);
       } else {
-        const speaker = text("span", groupDisplayLabel(editor, currentTurn.groupId));
+        const speaker = text("span", currentTurn.label ?? groupDisplayLabel(editor, currentTurn.groupId));
+        if (editor.revision.preview) speaker.textContent = "Спикер уточняется";
         speaker.className = "turn-speaker";
-        body.append(speaker);
+        const chooseSpeaker = document.createElement("button");
+        chooseSpeaker.type = "button";
+        chooseSpeaker.className = "speaker-assignment-button";
+        chooseSpeaker.disabled = Boolean(editor.revision.preview);
+        chooseSpeaker.setAttribute("aria-label", "Изменить спикера " +
+          (currentTurn.segments.length > 1 ? "отдельной реплики этого блока" : "этой реплики"));
+        chooseSpeaker.append(speaker);
+        chooseSpeaker.addEventListener("click", () => openSegmentSpeaker(
+          currentTurn.segments.map((segment) => segment.source_segment_id)
+        ).catch(showError));
+        body.append(chooseSpeaker);
       }
       if (currentTurn.separate) {
-        const badge = text("span", "Одновременная речь — проверить");
+        const rivals = currentTurn.segments.some((part) => (part.speaker_group_ids?.length || 0) > 1);
+        const badge = text("span", rivals ? "Спорная подпись — проверить" : "Требуется проверка");
+        badge.className = "review-badge";
+        body.append(badge);
+      }
+      if (timing?.timing_source === "asr_segment") {
+        const badge = text("span", "Приблизительные таймкоды ASR");
         badge.className = "review-badge";
         body.append(badge);
       }
       const paragraph = document.createElement("p");
       paragraph.className = "transcript-text";
+      if (canonical && editor.mode === "edit" && turnIndex > 0 && currentTurn.groupId &&
+          currentTurn.groupId === turns[turnIndex - 1].groupId) {
+        paragraph.append(turnBoundaryButton(editor, first, "join"));
+      }
       currentTurn.segments.forEach((segment, index) => {
         const draft = segmentText(editor, segment);
         if (editor.mode === "edit") {
-          const input = document.createElement("textarea");
-          input.className = "transcript-edit";
-          input.dataset.segmentId = segment.source_segment_id;
-          input.rows = Math.max(2, Math.ceil(draft.length / 84));
-          input.value = draft;
-          input.setAttribute("aria-label", "Текст фрагмента");
-          input.addEventListener("input", () => { editor.segmentDrafts.set(segment.source_segment_id, input.value); });
-          paragraph.append(input);
+          if (canonical && index > 0) paragraph.append(turnBoundaryButton(editor, segment, "split"));
+          paragraph.append(editTranscriptFragment(editor, segment, draft));
         } else {
           const content = text("span", draft);
           content.className = "transcript-segment";
           content.dataset.segmentId = segment.source_segment_id;
           if (editor.draftMode === "raw") content.classList.add("source-segment");
+          if (!editor.revision.preview) {
+            content.tabIndex = 0;
+            content.setAttribute("role", "button");
+            const timing = editor.timingBySegment.get(segment.source_segment_id);
+            content.setAttribute("aria-label", "Изменить спикера реплики " +
+              (timing ? formatTime(timing.start_ms) : "без таймкода"));
+            const chooseSpeaker = () => {
+              const selection = document.getSelection?.();
+              if (selection && !selection.isCollapsed) return;
+              return openSegmentSpeaker([segment.source_segment_id]).catch(showError);
+            };
+            content.addEventListener("click", chooseSpeaker);
+            content.addEventListener("keydown", (event) => {
+              if (!["Enter", " "].includes(event.key)) return;
+              event.preventDefault();
+              return chooseSpeaker();
+            });
+          }
           paragraph.append(content);
           if (index < currentTurn.segments.length - 1) paragraph.append(document.createTextNode(" "));
         }
@@ -1000,7 +1421,48 @@
       row.append(seekButton, body);
       list.append(row);
     });
+    if (canonical && editor.mode === "edit") {
+      const omitted = editor.revision.segments.filter((segment) => !segment.text.trim() &&
+        segment.assignment_method !== "no_speech");
+      if (omitted.length) {
+        const blanks = document.createElement("details");
+        blanks.append(text("summary", "Восстановить очищенные фрагменты"));
+        for (const segment of omitted) {
+          const timing = editor.timingBySegment.get(segment.source_segment_id);
+          blanks.append(text("p", timing ? formatTime(timing.start_ms) : "Без таймкода"));
+          blanks.append(editTranscriptFragment(editor, segment, segmentText(editor, segment)));
+        }
+        list.append(blanks);
+      }
+    }
     updateDraftStatus(editor);
+  }
+
+  function editTranscriptFragment(editor, segment, value) {
+    const input = document.createElement("textarea");
+    input.className = "transcript-edit";
+    input.dataset.segmentId = segment.source_segment_id;
+    input.rows = Math.max(2, Math.ceil(value.length / 84));
+    input.value = value;
+    input.setAttribute("aria-label", "Текст фрагмента");
+    input.addEventListener("input", () => editor.segmentDrafts.set(segment.source_segment_id, input.value));
+    return input;
+  }
+
+  function turnBoundaryButton(editor, segment, boundary) {
+    const sourceId = segment.source_segment_id;
+    const active = editor.turnBoundaryDrafts.get(sourceId) === boundary;
+    const label = boundary === "split" ? "Разделить здесь" : "Объединить с предыдущей репликой";
+    const button = text("button", active ? "Отменить правку границы" : label);
+    button.type = "button";
+    button.className = "secondary";
+    button.addEventListener("click", () => {
+      if (editor.saving) return;
+      if (active) editor.turnBoundaryDrafts.delete(sourceId);
+      else editor.turnBoundaryDrafts.set(sourceId, boundary);
+      renderTranscript();
+    });
+    return button;
   }
 
   async function mergeSpeakerGroup(editor, sourceGroupId, targetGroupId, button) {
@@ -1061,9 +1523,10 @@
       list.append(text("p", "Нет выбранного спикера."));
       return;
     }
-    const rows = groupSegments(editor, groupId);
-    byId("speaker-timeline-title").textContent = groupDisplayLabel(editor, groupId) + " · таймкоды";
-    byId("speaker-timeline-help").textContent = rows.length + " реплик этой записи. Нажмите на таймкод, чтобы прослушать фрагмент.";
+    const unknown = groupId === "__unassigned__";
+    const rows = groupSegments(editor, unknown ? null : groupId);
+    byId("speaker-timeline-title").textContent = (unknown ? "Неизвестный спикер" : groupDisplayLabel(editor, groupId)) + " · таймкоды";
+    byId("speaker-timeline-help").textContent = rows.length + " реплик этой записи. Таймкод включает фрагмент; подпись спикера открывает выбор для этой реплики.";
     rows.forEach((segment) => {
       const timing = editor.timingBySegment.get(segment.source_segment_id);
       const row = document.createElement("article");
@@ -1072,8 +1535,17 @@
       seekButton.type = "button";
       seekButton.className = "timestamp";
       seekButton.disabled = !timing;
+      if (timing?.timing_source === "asr_segment") {
+        seekButton.textContent = "≈ " + seekButton.textContent;
+        seekButton.title = "Приблизительный таймкод исходного ASR-фрагмента";
+      }
       if (timing) seekButton.addEventListener("click", () => playSample(editor, segment));
       const content = document.createElement("div");
+      const chooseSpeaker = text("button", groupDisplayLabel(editor, effectiveGroupId(editor, segment)) + " · изменить");
+      chooseSpeaker.type = "button";
+      chooseSpeaker.className = "speaker-assignment-button";
+      chooseSpeaker.addEventListener("click", () => openSegmentSpeaker([segment.source_segment_id]).catch(showError));
+      content.append(chooseSpeaker);
       content.append(text("p", segmentText(editor, segment)));
       row.append(seekButton, content);
       list.append(row);
@@ -1084,19 +1556,34 @@
     const panel = byId("speaker-panel");
     panel.replaceChildren();
     const editor = state.editor;
-    if (!editor?.revision) {
+    if (!editor?.revision || editor.revision.preview) {
+      byId("open-speakers-button").disabled = true;
       panel.append(text("p", "Спикеры станут доступны после публикации транскрипции."));
       return;
     }
     const groups = visibleGroups(editor);
+    const unassigned = groupSegments(editor, null);
     byId("open-speakers-button").textContent = "Изменить спикеров";
-    byId("open-speakers-button").disabled = !groups.length;
-    if (!groups.length) {
+    byId("open-speakers-button").disabled = !groups.length && !unassigned.length;
+    if (unassigned.length) {
+      const card = document.createElement("section");
+      card.className = "speaker-card unknown-speaker-card";
+      card.append(text("h3", "Неизвестный спикер"), text("p", unassigned.length + " реплик без назначения"),
+        text("p", "Выберите спикера для каждой реплики в таймкодах."));
+      const timeline = text("button", "Таймкоды · " + unassigned.length);
+      timeline.type = "button";
+      timeline.className = "secondary";
+      timeline.addEventListener("click", () => openUnknownSpeakerTimeline(editor));
+      card.append(timeline);
+      panel.append(card);
+    }
+    if (!groups.length && !unassigned.length) {
       panel.append(text("p", "Группы спикеров не найдены."));
       return;
     }
-    groups.forEach((group, index) => {
+    groups.forEach((group) => {
       const groupId = group.speaker_group_id;
+      const number = groupNumber(editor, groupId);
       const context = groupSegments(editor, groupId);
       const card = document.createElement("section");
       card.className = "speaker-card";
@@ -1105,13 +1592,15 @@
       heading.className = "speaker-card-heading";
       const identity = document.createElement("div");
       identity.className = "speaker-card-identity";
-      const title = text("h3", "Спикер " + (index + 1));
+      const title = text("h3", "Спикер " + number +
+        (!isGenericGroupLabel(group.label) && group.label ? " · " + group.label : ""));
       const metrics = text("p", context.length + " реплик · " + formatTime(groupDuration(editor, groupId)) + " речи");
       metrics.className = "speaker-metrics";
       identity.append(title, metrics);
       const actions = document.createElement("div");
       actions.className = "speaker-card-actions";
-      const sample = sampleSegments(editor, groupId)[0];
+      const reference = enrollmentSample(editor, groupId);
+      const sample = reference || sampleSegments(editor, groupId)[0];
       const listen = text("button", "Слушать");
       listen.type = "button";
       listen.className = "secondary";
@@ -1125,13 +1614,14 @@
       actions.append(listen, timeline);
       heading.append(identity, actions);
       const excerpt = text("p", groupFirstPhrase(editor, groupId));
+      if (!context.length) excerpt.textContent = "Пока нет назначенных реплик. Назначьте эту группу через подпись спикера в тексте.";
       excerpt.className = "speaker-excerpt";
       const name = document.createElement("input");
       name.className = "group-label-input";
       name.value = editor.identityDrafts.get(groupId) ?? (isGenericGroupLabel(group.label) ? "" : group.label);
       name.maxLength = 240;
       name.placeholder = "Имя и фамилия";
-      name.setAttribute("aria-label", "Имя и фамилия для спикера " + (index + 1));
+      name.setAttribute("aria-label", "Имя и фамилия для спикера " + number);
       const save = text("button", "Сохранить имя");
       save.type = "button";
       save.disabled = !name.value.trim() || editor.saving;
@@ -1144,17 +1634,38 @@
       nameRow.className = "speaker-identity";
       nameRow.append(name, save);
       card.append(heading, excerpt, nameRow);
+      if (group.assignment_status === "auto_assigned" && !isGenericGroupLabel(group.label)) {
+        const badge = text("p", "Имя подставлено по голосу");
+        badge.className = "speaker-metrics";
+        card.append(badge);
+      }
+      if (group.suggested_name) {
+        const suggestion = document.createElement("div");
+        suggestion.className = "speaker-identity";
+        suggestion.append(text("p", "Возможное совпадение: " + group.suggested_name));
+        for (const [decision, label] of [["confirm", "Подтвердить"], ["reject", "Отклонить"]]) {
+          const review = text("button", label);
+          review.type = "button";
+          review.className = "secondary";
+          review.disabled = editor.saving;
+          review.addEventListener("click", () => reviewVoiceSuggestion(editor, groupId, decision));
+          suggestion.append(review);
+        }
+        card.append(suggestion);
+      }
 
       const sampleControl = document.createElement("details");
       sampleControl.className = "sample-control speaker-sample-control";
       sampleControl.append(text("summary", "Качество и образец голоса"));
       const sampleBody = document.createElement("div");
-      const sampleEligible = group.assignment_status === "confirmed" && !isGenericGroupLabel(group.label);
+      const confirmedName = group.assignment_status === "confirmed" && !isGenericGroupLabel(group.label);
+      const sampleEligible = confirmedName && Boolean(reference);
       sampleBody.append(text(
         "p",
         sampleEligible
           ? "После прослушивания фрагмента подтвердите добавление образца для автоматического сопоставления."
-          : "Сначала укажите и сохраните имя спикера. Образец добавляется только после явного подтверждения.",
+          : confirmedName ? "Для образца нужна однозначная реплика от одной секунды."
+            : "Сначала укажите и сохраните имя спикера. Образец добавляется только после явного подтверждения.",
       ));
       const consent = document.createElement("input");
       consent.type = "checkbox";
@@ -1165,11 +1676,11 @@
       const enroll = text("button", "Добавить образец голоса");
       enroll.type = "button";
       enroll.className = "secondary enroll-sample";
-      enroll.disabled = !sampleEligible || editor.saving;
+      enroll.disabled = true;
       consent.addEventListener("change", () => {
         enroll.disabled = !sampleEligible || !consent.checked || editor.saving;
       });
-      enroll.addEventListener("click", () => enrollSpeakerSample(editor, group, consent, enroll));
+      enroll.addEventListener("click", () => enrollSpeakerSample(editor, group, reference, consent, enroll));
       sampleBody.append(consentLabel, enroll);
       sampleControl.append(sampleBody);
       card.append(sampleControl);
@@ -1185,7 +1696,7 @@
         const controls = document.createElement("div");
         controls.className = "speaker-merge-controls";
         const select = document.createElement("select");
-        select.setAttribute("aria-label", "Объединить спикера " + (index + 1) + " с другой локальной группой");
+        select.setAttribute("aria-label", "Объединить спикера " + number + " с другой локальной группой");
         select.append(new Option("Выберите спикера", ""));
         groups.filter((item) => item.speaker_group_id !== groupId).forEach((item) => {
           const targetNumber = groupNumber(editor, item.speaker_group_id);
@@ -1227,8 +1738,115 @@
 
   function applyEditorRevision(editor, revision) {
     editor.revision = revision;
+    applyRevisionTimings(editor, revision);
     editor.groupById = new Map(revision.groups.map((group) => [group.speaker_group_id, group]));
     editor.decisions.clear();
+    byId("subtitle-line").textContent = "";
+    synchronizeAnalysisPanel(editor);
+  }
+
+  function showRecordingSection(section) {
+    const analysis = section === "analysis";
+    const becameVisible = analysis && byId("record-analysis").hidden;
+    byId("record-transcript").hidden = analysis;
+    byId("record-analysis").hidden = !analysis;
+    byId("record-transcript-button").setAttribute("aria-pressed", String(!analysis));
+    byId("record-analysis-button").setAttribute("aria-pressed", String(analysis));
+    if (becameVisible) state.editor?.analysisPanel?.reloadProfiles?.();
+  }
+
+  function synchronizeAnalysisPanel(editor) {
+    if (!globalThis.NextMeetingAnalysis || state.editor !== editor) return;
+    const revision = editor.revision?.revision;
+    byId("record-analysis-empty").hidden = Boolean(revision && !editor.revision.preview);
+    if (!revision || editor.revision.preview) {
+      editor.analysisPanel?.destroy();
+      editor.analysisPanel = null;
+      editor.analysisRevisionId = null;
+      return;
+    }
+    if (editor.analysisRevisionId === revision.id && editor.analysisPanel) return;
+    const options = {
+      jobId: editor.jobId, revisionId: revision.id, revisionNumber: revision.number,
+      request: (path, init = {}) => request(path, {
+        ...init, headers: { "Content-Type": "application/json", ...(init.headers || {}) },
+      }),
+      showAvailability: true,
+      ...(state.user?.role === "admin" ? { onConfigureKimi: openKimiSettings } : {}),
+      onEvidence: (evidence) => showAnalysisEvidence(editor, evidence).catch(showError),
+    };
+    if (editor.analysisPanel) editor.analysisPanel.update(options);
+    else editor.analysisPanel = globalThis.NextMeetingAnalysis.mount(byId("meeting-analysis-panel"), options);
+    editor.analysisRevisionId = revision.id;
+  }
+
+  async function showAnalysisEvidence(editor, evidence) {
+    if (state.editor !== editor) return;
+    if (editor.revision?.revision?.id === evidence.revisionId) {
+      showRecordingSection("transcript");
+      const segment = editor.revision.segments.find(
+        (item) => item.source_segment_id === evidence.segmentId,
+      );
+      const row = Array.from(document.querySelectorAll(".transcript-segment")).find(
+        (item) => item.dataset.segmentId === evidence.segmentId,
+      );
+      row?.scrollIntoView?.({ behavior: "smooth", block: "center" });
+      if (segment && Number.isFinite(evidence.startMs)) playSample(editor, segment);
+      return;
+    }
+    // A pinned historical quotation opens independently; never replace an editing draft.
+    const snapshot = await request("/jobs/" + encodeURIComponent(editor.jobId) +
+      "/transcript/revisions/" + encodeURIComponent(evidence.revisionId));
+    if (state.editor !== editor) return;
+    const segment = snapshot.segments.find((item) => item.source_segment_id === evidence.segmentId);
+    if (!segment) throw new Error("Фрагмент не найден в сохранённой ревизии.");
+    const dialog = document.createElement("dialog");
+    dialog.className = "analysis-evidence-dialog";
+    const heading = document.createElement("h3");
+    heading.textContent = "Фрагмент сохранённой ревизии " + snapshot.revision.number;
+    const quote = document.createElement("blockquote");
+    quote.textContent = segment.text;
+    const audio = document.createElement("audio");
+    audio.controls = true;
+    audio.preload = "metadata";
+    audio.src = api + "/jobs/" + encodeURIComponent(editor.jobId) + "/audio?run_id=" +
+      encodeURIComponent(snapshot.revision.job_run_id);
+    audio.addEventListener("loadedmetadata", () => {
+      if (Number.isFinite(evidence.startMs)) audio.currentTime = evidence.startMs / 1000;
+    }, { once: true });
+    const close = document.createElement("button");
+    close.type = "button";
+    close.textContent = "Закрыть";
+    close.addEventListener("click", () => dialog.close());
+    const handle = { dialog, audio };
+    editor.analysisDialogs ||= new Set();
+    editor.analysisDialogs.add(handle);
+    dialog.addEventListener("close", () => {
+      audio.pause();
+      editor.analysisDialogs.delete(handle);
+      dialog.remove();
+    });
+    byId("audio-player").pause();
+    dialog.append(heading, quote, audio, close);
+    document.body.append(dialog);
+    dialog.showModal();
+  }
+
+  function applyRevisionTimings(editor, revision, sourceSegments = null) {
+    const timings = sourceSegments
+      ? new Map(sourceSegments.filter((segment) => Number.isInteger(segment.start_ms) &&
+          Number.isInteger(segment.end_ms) && segment.start_ms >= 0 && segment.end_ms > segment.start_ms)
+        .map((segment) => [String(segment.id), segment]))
+      : new Map(editor.timingBySegment);
+    (revision?.segments || []).forEach((segment) => {
+      const id = segment.source_segment_id;
+      if (segment.raw_asr_segment_id != null) timings.delete(id);
+      if (Number.isInteger(segment.start_ms) && Number.isInteger(segment.end_ms) &&
+          segment.start_ms >= 0 && segment.end_ms > segment.start_ms) {
+        timings.set(id, { ...segment, id });
+      }
+    });
+    editor.timingBySegment = timings;
   }
 
   function hasChangesOutsideGroup(editor, groupId) {
@@ -1253,7 +1871,7 @@
       notify("Сначала сохраните или отмените другие правки транскрипции.", true);
       return;
     }
-    if (displayName === group.label) {
+    if (displayName === group.label && group.assignment_status === "confirmed") {
       editor.identityDrafts.delete(group.speaker_group_id);
       renderSpeakerPanel();
       return;
@@ -1285,14 +1903,20 @@
     }
   }
 
-  async function enrollSpeakerSample(editor, group, consent, button) {
-    if (state.editor !== editor || editor.saving || !consent.checked) return;
+  async function enrollSpeakerSample(editor, group, segment, consent, button) {
+    if (state.editor !== editor || editor.saving || !segment || !consent.checked) return;
     button.disabled = true;
     try {
       const result = await request(
         "/jobs/" + encodeURIComponent(editor.jobId) + "/transcript/groups/" +
           encodeURIComponent(group.speaker_group_id) + "/samples",
-        { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" },
+        {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            source_segment_id: segment.source_segment_id,
+            expected_revision_number: editor.revision.revision.number,
+          }),
+        },
       );
       if (state.editor !== editor) return;
       consent.checked = false;
@@ -1308,12 +1932,46 @@
     }
   }
 
+  async function reviewVoiceSuggestion(editor, groupId, decision) {
+    if (state.editor !== editor || editor.saving) return;
+    if (hasEditorChanges(editor)) {
+      notify("Сначала сохраните или отмените правки транскрипции.", true);
+      return;
+    }
+    setEditorBusy(editor, true);
+    try {
+      const revision = await request(
+        "/jobs/" + encodeURIComponent(editor.jobId) + "/transcript/groups/" +
+          encodeURIComponent(groupId) + "/voice-suggestion",
+        {
+          method: "POST", headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ decision, expected_revision_number: editor.revision.revision.number }),
+        },
+      );
+      if (state.editor !== editor) return;
+      applyEditorRevision(editor, revision);
+      notify(decision === "confirm" ? "Имя спикера подтверждено." : "Предложение отклонено.");
+    } catch (error) {
+      if (state.editor === editor) showError(error);
+    } finally {
+      if (state.editor === editor) {
+        setEditorBusy(editor, false);
+        renderSpeakerPanel();
+        renderTranscript();
+      }
+    }
+  }
+
   function currentSubtitle(timeMs) {
     const editor = state.editor;
     if (!editor?.revision) return null;
     return editor.revision.segments.find((segment) => {
+      if (!segmentText(editor, segment).trim() || segment.assignment_method === "no_speech") return false;
+      if (Array.isArray(segment.speech_spans)) {
+        return segment.speech_spans.some(([start, end]) => timeMs >= start && timeMs < end);
+      }
       const timing = editor.timingBySegment.get(segment.source_segment_id);
-      return timing && timeMs >= timing.start_ms && timeMs <= timing.end_ms;
+      return timing && timeMs >= timing.start_ms && timeMs < timing.end_ms;
     });
   }
 
@@ -1321,11 +1979,10 @@
     const subtitle = currentSubtitle(timeMs);
     byId("subtitle-line").textContent = subtitle
       ? segmentText(state.editor, subtitle)
-      : "Субтитры появятся после обработки.";
+      : (state.editor?.revision ? "" : "Субтитры появятся после обработки.");
     document.querySelectorAll(".transcript-segment").forEach((row) => {
       const id = row.dataset.segmentId;
-      const timing = state.editor?.timingBySegment.get(id);
-      row.classList.toggle("active", Boolean(timing && timeMs >= timing.start_ms && timeMs <= timing.end_ms));
+      row.classList.toggle("active", subtitle?.source_segment_id === id);
     });
   }
 
@@ -1335,7 +1992,7 @@
     const generation = state.generation;
     try {
       const path = "/jobs/" + encodeURIComponent(editor.jobId);
-      const [source, viewPreference] = await Promise.all([
+      let [source, viewPreference] = await Promise.all([
         request(path + "/source"),
         request(path + "/transcript/view-preference"),
       ]);
@@ -1353,10 +2010,38 @@
       } catch (error) {
         if (error instanceof StaleSessionError || state.editor !== editor) return;
         unavailable = error.message;
+        // A preview never creates an editor revision. Final publication remains atomic,
+        // and a failed retry or cancelled diarization cannot overwrite manual edits.
+        if (error.status === 404 && source.segments?.length) {
+          transcript = {
+            preview: true, revision: null, groups: [],
+            segments: source.segments.map((segment) => ({
+              source_segment_id: String(segment.id), text: segment.text,
+              primary_group_id: null, speaker_group_ids: [], requires_review: false,
+            })),
+            view: { resolved: "raw", requested: "raw" },
+          };
+        }
       }
       if (generation !== state.generation || state.editor !== editor || hasEditorChanges(editor)) return;
+      if (transcript && !transcript.preview) {
+        const revisionRunId = transcript.revision.job_run_id;
+        const sourceIds = new Set((source.segments || []).map((segment) => String(segment.id)));
+        if (source.run_id !== revisionRunId || transcript.segments.some(
+          (segment) => !sourceIds.has(segment.source_segment_id)
+        )) {
+          source = await request(path + "/source?run_id=" + encodeURIComponent(revisionRunId));
+          if (generation !== state.generation || state.editor !== editor || hasEditorChanges(editor)) return;
+        }
+      }
       editor.revision = transcript;
-      editor.timingBySegment = new Map((source.segments || []).map((segment) => [String(segment.id), segment]));
+      synchronizeAnalysisPanel(editor);
+      applyRevisionTimings(editor, transcript, source.segments || []);
+      const audioRunId = transcript?.revision?.job_run_id || source.run_id;
+      if (audioRunId && editor.audioRunId !== audioRunId) {
+        byId("audio-player").src = api + path + "/audio?run_id=" + encodeURIComponent(audioRunId);
+        editor.audioRunId = audioRunId;
+      }
       editor.groupById = new Map((transcript?.groups || []).map((group) => [group.speaker_group_id, group]));
       editor.transcriptView = transcript?.view || null;
       editor.draftMode = transcript?.view?.resolved === "raw" ? "raw" : "clean";
@@ -1376,12 +2061,18 @@
       if (state.editor !== editor || generation !== state.generation || hasEditorChanges(editor)) return;
       renderSpeakerPanel();
       renderTranscript();
-      byId("save-editor-button").disabled = !transcript;
-      byId("edit-transcript-button").disabled = !transcript;
-      byId("download-text-button").hidden = !transcript;
-      byId("editor-help").textContent = transcript
-        ? "Ревизия " + transcript.revision.number + ". Нажмите таймкод, чтобы прослушать фрагмент."
-        : unavailable || "Дождитесь публикации результата обработки.";
+      const editable = Boolean(transcript && !transcript.preview);
+      byId("save-editor-button").disabled = !editable;
+      byId("edit-transcript-button").disabled = !editable;
+      byId("download-text-button").hidden = !editable;
+      byId("draft-mode-switch").hidden = Boolean(transcript?.preview);
+      byId("editor-help").textContent = transcript?.preview
+        ? (["queued", "processing"].includes(source.status)
+          ? "Текст уже доступен. Разделение спикеров продолжается; страница обновится автоматически."
+          : "Сохранён предварительный текст. Обработка не завершена; после успешного повтора станет доступен редактор.")
+        : transcript
+          ? "Ревизия " + transcript.revision.number + ". Нажмите таймкод, чтобы прослушать фрагмент."
+          : unavailable || "Дождитесь публикации результата обработки.";
     } catch (error) {
       if (error instanceof StaleSessionError || state.editor !== editor) return;
       editor.unavailable = error.message;
@@ -1411,6 +2102,7 @@
     const editor = {
       jobId: job.id, job, revision: null, timingBySegment: new Map(),
       rawTextBySegment: new Map(), groupById: new Map(), decisions: new Map(), suggestions: [], segmentDrafts: new Map(), speakerDrafts: new Map(), identityDrafts: new Map(), mode: "read",
+      turnBoundaryDrafts: new Map(),
       draftMode: "clean", selectedGroupId: null, timelineGroupId: null,
       unavailable: "", loading: false, saving: false,
     };
@@ -1418,15 +2110,16 @@
     byId("editor-title").textContent = job.source_name;
     byId("editor-status").textContent = jobStatusText(job);
     byId("audio-player").src = api + "/jobs/" + encodeURIComponent(job.id) + "/audio";
+    updateReprocessAction();
     activateView("editor");
     await refreshEditor(editor);
   }
 
   async function saveEditor() {
     const editor = state.editor;
-    if (!editor?.revision || editor.mode !== "edit" || editor.saving || byId("save-editor-button").disabled) return;
-    const { segmentTexts, groupUpdates, speakerUpdates } = editorChanges(editor);
-    if (!Object.keys(segmentTexts).length && !Object.keys(groupUpdates).length && !Object.keys(speakerUpdates).length) {
+    if (!editor?.revision || editor.revision.preview || editor.mode !== "edit" || editor.saving || byId("save-editor-button").disabled) return;
+    const { segmentTexts, groupUpdates, speakerUpdates, turnBoundaries } = editorChanges(editor);
+    if (![segmentTexts, groupUpdates, speakerUpdates, turnBoundaries].some((changes) => Object.keys(changes).length)) {
       notify(hasIdentityDrafts(editor)
         ? "Сохраните имя спикера в соответствующей строке."
         : "Нет изменений для сохранения.");
@@ -1435,7 +2128,8 @@
     setEditorBusy(editor, true);
     try {
       let result = editor.revision;
-      if (Object.keys(segmentTexts).length || Object.keys(groupUpdates).length) {
+      const canonical = Array.isArray(editor.revision.turns);
+      if (canonical || Object.keys(segmentTexts).length || Object.keys(groupUpdates).length) {
         result = await request("/jobs/" + encodeURIComponent(editor.jobId) + "/transcript", {
           method: "PATCH",
           headers: { "Content-Type": "application/json" },
@@ -1443,12 +2137,13 @@
             expected_revision_number: result.revision.number,
             segment_texts: segmentTexts,
             group_updates: groupUpdates,
+            ...(canonical ? { segment_speakers: speakerUpdates, turn_boundaries: turnBoundaries } : {}),
           }),
         });
         if (state.editor !== editor) return;
         applyEditorRevision(editor, result);
       }
-      for (const [segmentId, groupId] of Object.entries(speakerUpdates)) {
+      for (const [segmentId, groupId] of canonical ? [] : Object.entries(speakerUpdates)) {
         result = await request("/jobs/" + encodeURIComponent(editor.jobId) + "/transcript/segments/" +
           encodeURIComponent(segmentId) + "/speaker", {
           method: "PUT",
@@ -1461,6 +2156,7 @@
       editor.suggestions = [];
       editor.segmentDrafts.clear();
       editor.speakerDrafts.clear();
+      editor.turnBoundaryDrafts?.clear();
       byId("editor-conflict").hidden = true;
       renderSpeakerPanel();
       setTranscriptMode(editor, "read");
@@ -1479,12 +2175,13 @@
   async function downloadTranscriptText() {
     const editor = state.editor;
     const button = byId("download-text-button");
-    if (!editor?.revision || button.disabled) return;
+    if (!editor?.revision || editor.revision.preview || button.disabled) return;
     const generation = state.generation;
     button.disabled = true;
     try {
       const response = await fetch(
-        api + "/jobs/" + encodeURIComponent(editor.jobId) + "/transcript/export?format=txt",
+        api + "/jobs/" + encodeURIComponent(editor.jobId) + "/transcript/export?format=txt" +
+          (editor.draftMode === "raw" ? "&view=raw" : ""),
         { credentials: "same-origin" },
       );
       requireGeneration(generation);
@@ -1567,11 +2264,13 @@
     }
     const generation = state.generation;
     const body = new FormData(form);
+    const profileId = byId("upload-processing-profile").value;
     let uploadedJob = null;
     state.uploadBusy = true;
     button.disabled = true;
     button.textContent = "Загрузка…";
     byId("media-input").disabled = true;
+    byId("upload-processing-profile").disabled = true;
     try {
       const created = await request("/jobs", { method: "POST", body });
       requireGeneration(generation);
@@ -1580,7 +2279,7 @@
       button.textContent = "Запуск обработки…";
       let runError = null;
       try {
-        await enqueueRun(uploadedJob);
+        await enqueueRun(uploadedJob, profileId);
       } catch (error) {
         if (error instanceof StaleSessionError) throw error;
         runError = error;
@@ -1611,6 +2310,7 @@
       if (generation === state.generation) {
         state.uploadBusy = false;
         byId("media-input").disabled = false;
+        fillProcessingProfiles(byId("upload-processing-profile"), state.uploadProfileId);
         button.textContent = "Загрузить и транскрибировать";
         if (uploadedJob) resetUploadDraft();
         updateSelectedMedia();
@@ -1649,6 +2349,26 @@
   byId("cancel-editor-button").addEventListener("click", cancelTranscriptEditor);
   byId("download-text-button").addEventListener("click", downloadTranscriptText);
   byId("open-speakers-button").addEventListener("click", () => openSpeakers());
+  byId("segment-speaker-source").addEventListener("change", updateSegmentSpeakerSelection);
+  byId("segment-speaker-target").addEventListener("change", updateSegmentSpeakerSave);
+  byId("save-segment-speaker").addEventListener("click", () => saveSegmentSpeaker().catch(showError));
+  byId("close-segment-speaker").addEventListener("click", closeSegmentSpeaker);
+  byId("segment-speaker-play").addEventListener("click", () => {
+    const editor = state.editor;
+    const segment = editor?.revision?.segments.find((item) =>
+      item.source_segment_id === byId("segment-speaker-source").value
+    );
+    if (segment) playSample(editor, segment);
+  });
+  byId("segment-speaker-reload").addEventListener("click", async () => {
+    const editor = state.editor;
+    closeSegmentSpeaker();
+    if (editor) await refreshEditor(editor);
+  });
+  byId("segment-speaker-dialog").addEventListener("cancel", (event) => {
+    if (state.editor?.saving) event.preventDefault();
+    else closeSegmentSpeaker();
+  });
   byId("close-speakers-button").addEventListener("click", closeSpeakers);
   byId("clean-draft-button").addEventListener("click", () => setDraftMode("clean"));
   byId("raw-draft-button").addEventListener("click", () => setDraftMode("raw"));
@@ -1756,6 +2476,9 @@
     });
   });
   byId("media-input").addEventListener("change", updateSelectedMedia);
+  byId("upload-processing-profile").addEventListener("change", (event) => {
+    state.uploadProfileId = event.currentTarget.value;
+  });
   const goToJobs = () => {
     if (!state.user) return;
     activateView("jobs");
@@ -1794,6 +2517,17 @@
     activateView("jobs");
     loadJobs().catch(showError);
   });
+  byId("record-transcript-button").addEventListener("click", () => showRecordingSection("transcript"));
+  byId("record-analysis-button").addEventListener("click", () => showRecordingSection("analysis"));
+  byId("return-to-recording").addEventListener("click", () => {
+    if (!state.editor || !state.user) return;
+    activateView("editor");
+    showRecordingSection("analysis");
+  });
+  byId("editor-reprocess-button").addEventListener("click", () => openReprocess(state.editor?.job));
+  byId("close-reprocess").addEventListener("click", () => byId("reprocess-dialog").close());
+  byId("reprocess-dialog").addEventListener("close", () => { state.reprocessJob = null; });
+  byId("reprocess-form").addEventListener("submit", submitReprocess);
 
   document.querySelectorAll("[data-view]").forEach((button) => {
     button.addEventListener("click", async () => {

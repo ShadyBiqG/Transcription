@@ -125,10 +125,20 @@ def test_sample_uses_hidden_group_identity_and_ignores_submitted_profile_id(
         headers=_headers(client),
         json={"profile_id": "arbitrary-id"},
     )
+    endpoint = f"/api/v1/jobs/{job_id}/transcript/groups/group-a/samples"
+    stale = client.post(endpoint, headers=_headers(client), json={"expected_revision_number": 1})
+    assert stale.status_code == 409
+    unrelated = client.post(endpoint, headers=_headers(client), json={
+        "expected_revision_number": 2, "source_segment_id": "other-fragment",
+    })
+    assert unrelated.status_code == 422
     enrolled = client.post(
-        f"/api/v1/jobs/{job_id}/transcript/groups/group-a/samples",
+        endpoint,
         headers=_headers(client),
-        json={"profile_id": "arbitrary-id"},
+        json={
+            "profile_id": "arbitrary-id", "expected_revision_number": 2,
+            "source_segment_id": identity.json()["segments"][0]["source_segment_id"],
+        },
     )
 
     assert unassigned.status_code == 422

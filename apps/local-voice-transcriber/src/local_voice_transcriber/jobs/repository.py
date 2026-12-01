@@ -11,6 +11,7 @@ from hashlib import sha256
 from pathlib import Path
 
 from ..asr.models import AsrRecognition
+from ..resources import ResourceArbiter
 from .models import Job, JobRun, JobStage, JobStatus
 
 
@@ -33,11 +34,23 @@ class JobRepository:
     connection между asyncio-задачами и даёт атомарный lease через BEGIN IMMEDIATE.
     """
 
-    def __init__(self, database_path: Path) -> None:
+    def __init__(
+        self, database_path: Path, *, resource_arbiter: ResourceArbiter | None = None
+    ) -> None:
         self._database_path = database_path
         self._database_path.parent.mkdir(parents=True, exist_ok=True)
+        self.resource_arbiter = resource_arbiter
+        if resource_arbiter is not None:
+            if resource_arbiter.database_path != database_path.resolve():
+                raise ValueError("ASR and admission must use the same SQLite database")
+
+    @staticmethod
+    def resource_owner_id(run_id: str, worker_id: str) -> str:
+        return f"asr:{run_id}:{worker_id}"
 
     def migrate(self) -> None:
+        if self.resource_arbiter is not None:
+            self.resource_arbiter.migrate()
         with self._connection() as connection:
             connection.executescript(
                 """
@@ -223,7 +236,7 @@ class JobRepository:
         asr_pack_id: str,
         voice_pack_id: str | None = None,
         max_attempts: int = 3,
-        diagnostics_packs: dict[str, str | None] | None = None,
+        diagnostics_packs: dict[str, object] | None = None,
     ) -> JobRun:
         if max_attempts < 1:
             raise ValueError("max_attempts должен быть положительным")
@@ -362,6 +375,11 @@ class JobRepository:
             ).fetchone()
             if row is None:
                 return None
+            if self.resource_arbiter is not None and not self.resource_arbiter.try_acquire(
+                "asr", self.resource_owner_id(row["id"], worker_id),
+                lease_seconds=lease_seconds, connection=connection,
+            ):
+                return None
             updated = connection.execute(
                 """
                 UPDATE next_job_runs
@@ -383,6 +401,10 @@ class JobRepository:
                 ),
             ).rowcount
             if updated != 1:
+                if self.resource_arbiter is not None:
+                    self.resource_arbiter.release(
+                        self.resource_owner_id(row["id"], worker_id), connection=connection
+                    )
                 return None
             connection.execute(
                 "UPDATE next_jobs SET status = ?, updated_at = ? WHERE id = ?",
@@ -399,7 +421,11 @@ class JobRepository:
 
     def heartbeat(self, *, run_id: str, worker_id: str, lease_seconds: int) -> bool:
         now = _now()
-        with self._connection() as connection:
+        with self._transaction() as connection:
+            if self.resource_arbiter is not None and not self.resource_arbiter.heartbeat(
+                self.resource_owner_id(run_id, worker_id), lease_seconds, connection=connection
+            ):
+                return False
             updated = connection.execute(
                 """
                 UPDATE next_job_runs
@@ -506,6 +532,10 @@ class JobRepository:
                 (next_status, completed_at, next_status, next_status, run_id),
             )
             if next_status is JobStatus.CANCELLED:
+                if self.resource_arbiter is not None and row["lease_owner"]:
+                    self.resource_arbiter.release(
+                        self.resource_owner_id(run_id, row["lease_owner"]), connection=connection
+                    )
                 connection.execute(
                     "UPDATE next_jobs SET status = ?, updated_at = ? WHERE current_run_id = ?",
                     (JobStatus.CANCELLED, now, run_id),
@@ -555,6 +585,10 @@ class JobRepository:
             ).fetchone()
             if row is None:
                 raise KeyError("Запуск задания не найден")
+            if self.resource_arbiter is not None:
+                resource_owner = self.resource_owner_id(run_id, worker_id)
+                if not self.resource_arbiter.release(resource_owner, connection=connection):
+                    raise InvalidRunState("Ресурсы запуска ещё заняты или допуск утрачен")
             updated = connection.execute(
                 """
                 UPDATE next_job_runs
@@ -580,12 +614,20 @@ class JobRepository:
         with self._transaction() as connection:
             rows = connection.execute(
                 """
-                SELECT id, job_id, stage_manifest_json FROM next_job_runs
+                SELECT id, job_id, stage_manifest_json, lease_owner FROM next_job_runs
                 WHERE status = ? AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
                 """,
                 (JobStatus.PROCESSING, now_text),
             ).fetchall()
+            stalled = []
             for row in rows:
+                if self.resource_arbiter is not None:
+                    resource_owner = self.resource_owner_id(row["id"], row["lease_owner"])
+                    if self.resource_arbiter.recovery_blocked(
+                        resource_owner, connection=connection
+                    ):
+                        continue
+                    self.resource_arbiter.release(resource_owner, connection=connection)
                 connection.execute(
                     """
                     UPDATE next_job_runs
@@ -605,7 +647,8 @@ class JobRepository:
                     "UPDATE next_jobs SET status = ?, updated_at = ? WHERE current_run_id = ?",
                     (JobStatus.STALLED, now_text, row["id"]),
                 )
-        return [str(row["id"]) for row in rows]
+                stalled.append(str(row["id"]))
+        return stalled
 
     def requeue_stalled(self) -> tuple[list[str], list[str]]:
         """Возвращает (requeued, exhausted), не повышая attempt дважды."""
@@ -723,6 +766,17 @@ class JobRepository:
         with self._connection() as connection:
             return connection.execute(
                 "SELECT * FROM next_asr_segments WHERE job_run_id = ? ORDER BY ordinal", (run_id,)
+            ).fetchall()
+
+    def source_words(self, run_id: str) -> list[sqlite3.Row]:
+        """Reads immutable aligned words in original ASR/word order, without projection."""
+        with self._connection() as connection:
+            return connection.execute(
+                """
+                SELECT words.* FROM next_asr_words AS words
+                JOIN next_asr_segments AS segments ON segments.id = words.asr_segment_id
+                WHERE segments.job_run_id = ? ORDER BY segments.ordinal, words.ordinal
+                """, (run_id,),
             ).fetchall()
 
     @contextmanager

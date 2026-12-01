@@ -57,10 +57,13 @@ class DiarizationMapper:
                 requires_review=False,
             )
 
+        # Significance describes a voice group across this ASR segment, not any
+        # individual VAD-sized interval. Count the clipped union so duplicate or
+        # overlapping intervals cannot inflate the group's evidence.
+        group_coverage = self._group_coverage_ms(segment, overlaps)
         significant_groups = {
-            interval.speaker_group_id
-            for interval, overlap_ms in overlaps
-            if overlap_ms / self._duration_ms(segment) >= self._policy.min_significant_overlap_ratio
+            group_id for group_id, covered_ms in group_coverage.items()
+            if covered_ms / self._duration_ms(segment) >= self._policy.min_significant_overlap_ratio
         }
         all_groups = {interval.speaker_group_id for interval, _ in overlaps}
         has_interval_overlap = self._has_interval_overlap(overlaps)
@@ -114,6 +117,31 @@ class DiarizationMapper:
         start_ms = max(segment.start_ms, interval.start_ms)
         end_ms = min(segment.end_ms, interval.end_ms)
         return max(0, end_ms - start_ms)
+
+    @staticmethod
+    def _group_coverage_ms(
+        segment: AsrSegmentReference,
+        overlaps: tuple[tuple[DiarizationInterval, int], ...],
+    ) -> dict[str, int]:
+        spans_by_group: dict[str, list[tuple[int, int]]] = {}
+        for interval, _overlap_ms in overlaps:
+            spans_by_group.setdefault(interval.speaker_group_id, []).append((
+                max(segment.start_ms, interval.start_ms),
+                min(segment.end_ms, interval.end_ms),
+            ))
+        coverage = {}
+        for group_id, spans in spans_by_group.items():
+            ordered = sorted(spans)
+            start, end = ordered[0]
+            covered_ms = 0
+            for next_start, next_end in ordered[1:]:
+                if next_start > end:
+                    covered_ms += end - start
+                    start, end = next_start, next_end
+                else:
+                    end = max(end, next_end)
+            coverage[group_id] = covered_ms + end - start
+        return coverage
 
     @staticmethod
     def _has_interval_overlap(overlaps: tuple[tuple[DiarizationInterval, int], ...]) -> bool:

@@ -23,6 +23,7 @@ try {
     switch ($Suite) {
         "ui" {
             Invoke-CheckedCommand "node" @("--check", "src/local_voice_transcriber/static/app.js")
+            Invoke-CheckedCommand "node" @("--test", "tests/ui/test_reader.cjs")
         }
         "jobs" {
             Invoke-CheckedCommand "uv" @(
@@ -52,6 +53,8 @@ try {
             )
         }
         "full" {
+            Invoke-CheckedCommand "node" @("--check", "src/local_voice_transcriber/static/app.js")
+            Invoke-CheckedCommand "node" @("--test", "tests/ui/test_reader.cjs")
             Invoke-CheckedCommand "uv" @("run", "--no-sync", "pytest", "--durations=15")
         }
     }

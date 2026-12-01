@@ -113,6 +113,52 @@ def test_rejects_duplicate_source_ids() -> None:
         DiarizationMapper().map((_asr("same", 0, 100), _asr("same", 100, 200)), ())
 
 
+def test_short_intervals_are_aggregated_per_voice_without_changing_original_links() -> None:
+    intervals = tuple(_interval(f"d-{index}", index * 1500, index * 1500 + 1000)
+                      for index in range(6))
+    result = DiarizationMapper().map((_asr("long-asr", 0, 10_000),), intervals)[0]
+
+    assert result.primary_speaker_group_id == "group-1"
+    assert result.requires_review is False
+    assert len(result.links) == 6
+    assert all(link.overlap_ms == 1000 for link in result.links)
+    assert all(link.overlap_ratio == pytest.approx(0.1) for link in result.links)
+    assert sum(link.is_primary for link in result.links) == 1
+    assert [interval.start_ms for interval in intervals] == [0, 1500, 3000, 4500, 6000, 7500]
+
+
+def test_overlapping_same_voice_intervals_do_not_inflate_significant_coverage() -> None:
+    result = DiarizationMapper().map((_asr("long-asr", 1000, 11_000),), (
+        _interval("duplicate-1", 500, 2000),
+        _interval("duplicate-2", 1000, 2000),
+        _interval("partial-overlap", 1500, 2500),
+    ))[0]
+
+    # Actual union inside ASR is 1.5s (15%), despite individual links totalling 3s.
+    assert result.primary_speaker_group_id is None
+    assert result.requires_review is True
+    assert not any(link.is_primary for link in result.links)
+    assert [link.overlap_ms for link in result.links] == [1000, 1000, 1000]
+
+
+def test_two_aggregated_significant_voices_stay_ambiguous_without_dominant_guess() -> None:
+    intervals = tuple(
+        _interval(f"a-{index}", index * 1000, index * 1000 + 900, group_id="group-a")
+        for index in range(6)
+    ) + tuple(
+        _interval(f"b-{index}", 6500 + index * 1000, 7400 + index * 1000, group_id="group-b")
+        for index in range(3)
+    )
+    result = DiarizationMapper().map((_asr("long-asr", 0, 10_000),), intervals)[0]
+
+    # A has 54% and B has 27%. Both exceed the unchanged 20% policy.
+    assert result.primary_speaker_group_id is None
+    assert result.requires_review is True
+    assert len(result.links) == 9
+    assert not any(link.is_primary for link in result.links)
+    assert all(link.requires_review for link in result.links)
+
+
 def test_rejects_invalid_interval_and_policy() -> None:
     with pytest.raises(ValueError, match="положительную длительность"):
         _asr("asr-1", 100, 100)

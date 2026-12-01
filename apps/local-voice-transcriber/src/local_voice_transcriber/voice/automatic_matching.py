@@ -130,6 +130,7 @@ class AutomaticSpeakerGroupMatch:
     profile_id: str | None
     confidence: VoiceMatchConfidence | None
     provenance: DecisionProvenance
+    index_generation_id: str | None = None
 
     def __post_init__(self) -> None:
         if not self.speaker_group_id:
@@ -257,7 +258,7 @@ class AutomaticVoiceMatchingService:
                 has_overlap=has_overlap,
                 reason="Голосовое сопоставление этой группы не выполнилось безопасно.",
             )
-        return _project_match(group_id, decision)
+        return _project_match(group_id, decision, generation_id=generation_id)
 
     def _search_interval(
         self,
@@ -335,6 +336,8 @@ def _to_search_hit(
 def _project_match(
     speaker_group_id: str,
     decision: VoiceMatchDecision,
+    *,
+    generation_id: str | None = None,
 ) -> AutomaticSpeakerGroupMatch:
     confidence = (
         VoiceMatchConfidence(
@@ -352,6 +355,7 @@ def _project_match(
         profile_id=decision.selected_profile_id,
         confidence=confidence,
         provenance=decision.provenance,
+        index_generation_id=generation_id,
     )
 
 

@@ -39,6 +39,60 @@ def test_baseline_is_immutable_and_same_retry_is_idempotent(tmp_path: Path) -> N
         )
 
 
+def test_new_run_publishes_new_baseline_and_keeps_old_edits_and_audio_reference(tmp_path: Path):
+    repository = _repository(tmp_path)
+    first = _cleanable_baseline(repository)
+    first_clean = repository.create_clean_draft(
+        owner_id="owner-a", job_id="clean-job", cleaner=FakeCleaner({"clean-segment": "Речь"}),
+    )
+    edited = repository.create_manual_revision(
+        owner_id="owner-a", job_id="clean-job",
+        expected_current_revision=first_clean.revision.info.number,
+        segment_texts={"clean-segment": "Моя правка"},
+    )
+    next_baseline = repository.create_baseline(
+        owner_id="owner-a", job_id="clean-job", job_run_id="new-run", groups=_groups(),
+        source_segments=[SourceSegmentSnapshot("new-segment", 0, "Новая речь")],
+    )
+    assert (next_baseline.info.parent_id, next_baseline.info.number) == (
+        edited.info.id, edited.info.number + 1,
+    )
+    assert repository.get_clean_draft_info(owner_id="owner-a", job_id="clean-job") is None
+    next_clean = repository.create_clean_draft(
+        owner_id="owner-a", job_id="clean-job", cleaner=FakeCleaner({}),
+    )
+    assert next_clean.info.source_revision_id == next_baseline.info.id
+    restored = repository.restore_revision(
+        owner_id="owner-a", job_id="clean-job", revision_id=edited.info.id,
+        expected_current_revision=next_clean.revision.info.number,
+    )
+    assert restored.info.job_run_id == first.info.job_run_id
+    assert restored.segments[0].text == "Моя правка"
+    assert repository.get_clean_draft_info(
+        owner_id="owner-a", job_id="clean-job",
+    ) == first_clean.info
+
+
+def test_additive_word_metadata_migration_preserves_legacy_baseline_and_retry_digest(
+    tmp_path: Path,
+) -> None:
+    repository = _repository(tmp_path)
+    baseline = _baseline(repository)
+    # Recreate the state of a pre-word-projection installation with real saved rows.
+    with sqlite3.connect(tmp_path / "next.sqlite3") as connection:
+        for column in (
+            "start_ms", "end_ms", "raw_asr_segment_id", "char_start", "char_end",
+            "word_start_ordinal", "word_end_ordinal", "timing_source", "assignment_method",
+        ):
+            connection.execute(f"ALTER TABLE next_revision_segments DROP COLUMN {column}")
+    repository.migrate()
+    repository.migrate()
+    assert repository.get_baseline_revision(owner_id="owner-a", job_id="job-a").segments == (
+        baseline.segments
+    )
+    assert _baseline(repository).info.id == baseline.info.id
+
+
 def test_manual_text_and_group_edit_create_new_snapshot(tmp_path: Path) -> None:
     repository = _repository(tmp_path)
     baseline = _baseline(repository)

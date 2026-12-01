@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from sqlite3 import Error as SQLiteError
 from typing import Annotated, Literal
 
 from fastapi import APIRouter, Body, Query, Request, Response
@@ -20,6 +21,7 @@ from ..editor import (
     TranscriptRevisionInfo,
     display_speaker_label,
 )
+from ..editor.turns import transcript_turns
 from ..jobs import JobRepository
 from ..voice.repository import SpeakerIdentityUnavailableError, VoiceDirectoryError
 
@@ -35,10 +37,10 @@ class GroupUpdateRequest(BaseModel):
     assignment_status: str = Field(min_length=1, max_length=64)
     provenance: str = Field(default="manual", min_length=1, max_length=64)
 
-    def to_domain(self, *, profile_id: str | None) -> GroupUpdate:
+    def to_domain(self) -> GroupUpdate:
         return GroupUpdate(
             label_snapshot=self.label_snapshot,
-            profile_id=profile_id,
+            profile_id=None,
             assignment_status=self.assignment_status,
             provenance=self.provenance,
         )
@@ -49,6 +51,8 @@ class ManualRevisionRequest(BaseModel):
 
     expected_revision_number: int = Field(ge=1)
     segment_texts: dict[str, str] = Field(default_factory=dict)
+    segment_speakers: dict[str, str | None] = Field(default_factory=dict)
+    turn_boundaries: dict[str, Literal["split", "join"] | None] = Field(default_factory=dict)
     group_updates: dict[str, GroupUpdateRequest] = Field(default_factory=dict)
     comment: str | None = Field(default=None, max_length=500)
 
@@ -88,9 +92,16 @@ class SpeakerIdentityRequest(BaseModel):
 class SegmentSpeakerRequest(BaseModel):
     """Новое локальное назначение спикера для одной реплики по таймкоду."""
 
-    speaker_group_id: str = Field(min_length=1, max_length=128)
+    speaker_group_id: str | None = Field(min_length=1, max_length=128)
     expected_revision_number: int = Field(ge=1)
     comment: str | None = Field(default=None, max_length=500)
+
+
+class VoiceSuggestionRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    decision: Literal["confirm", "reject"]
+    expected_revision_number: int = Field(ge=1)
 
 
 class TranscriptViewPreferenceRequest(BaseModel):
@@ -141,20 +152,41 @@ def _revision_info_projection(info: TranscriptRevisionInfo) -> dict[str, object]
     }
 
 
-def _group_projection(group: GroupSnapshot) -> dict[str, object]:
-    return {
+def _group_projection(group: GroupSnapshot, request: Request) -> dict[str, object]:
+    result = {
         "speaker_group_id": group.speaker_group_id,
         "label": display_speaker_label(group.label_snapshot),
         "assignment_status": group.assignment_status,
         "provenance": group.provenance,
         "merged_into_group_id": group.merged_into_group_id,
     }
+    if (group.assignment_status in {"candidate", "ambiguous"} and group.profile_id
+            and group.merged_into_group_id is None):
+        try:
+            profile = request.app.state.voice_directory_service.require_active_profile(
+                group.profile_id,
+            )
+            result["suggested_name"] = profile.display_name
+        except (SQLiteError, VoiceDirectoryError):
+            pass
+    return result
 
 
-def _revision_projection(revision: TranscriptRevision) -> dict[str, object]:
+def _legacy_timings(request: Request, revision: TranscriptRevision) -> dict[str, tuple[int, int]]:
+    if not any(segment.raw_asr_segment_id is None and segment.start_ms is None
+               for segment in revision.segments):
+        return {}
+    # The run belongs to this revision; a newer run must not change its bounds.
+    return {
+        str(row["id"]): (int(row["start_ms"]), int(row["end_ms"]))
+        for row in _jobs(request).source_segments(revision.info.job_run_id)
+    }
+
+
+def _revision_projection(revision: TranscriptRevision, request: Request) -> dict[str, object]:
     return {
         "revision": _revision_info_projection(revision.info),
-        "groups": [_group_projection(group) for group in revision.groups],
+        "groups": [_group_projection(group, request) for group in revision.groups],
         "segments": [
             {
                 "source_segment_id": segment.source_segment_id,
@@ -163,8 +195,28 @@ def _revision_projection(revision: TranscriptRevision) -> dict[str, object]:
                 "primary_group_id": segment.primary_group_id,
                 "speaker_group_ids": list(segment.speaker_group_ids),
                 "requires_review": segment.requires_review,
+                **{
+                    field: getattr(segment, field, None)
+                    for field in (
+                        "start_ms", "end_ms", "raw_asr_segment_id", "char_start", "char_end",
+                        "word_start_ordinal", "word_end_ordinal",
+                        "timing_source", "assignment_method", "speech_spans",
+                        "turn_boundary_before",
+                    )
+                },
             }
             for segment in revision.segments
+        ],
+        "turns": [
+            {
+                "speaker_group_id": turn.group_id,
+                "label": turn.label,
+                "source_segment_ids": [segment.source_segment_id for segment in turn.segments],
+                "start_ms": turn.start_ms,
+                "end_ms": turn.end_ms,
+                "requires_review": turn.requires_review,
+            }
+            for turn in transcript_turns(revision, _legacy_timings(request, revision))
         ],
     }
 
@@ -211,20 +263,29 @@ def _translate_speaker_identity_error(error: Exception) -> ApiError:
     return ApiError(409, "transcript_unavailable", "Транскрипция ещё не опубликована")
 
 
-def _transcript_text_export(revision: TranscriptRevision) -> str:
-    """Строит читабельный текст только из текущего owner-scoped снимка."""
-
-    groups = {group.speaker_group_id: group for group in revision.groups}
-    lines = ["Транскрипция", ""]
-    for segment in revision.segments:
-        label = "Спикер"
-        effective_group_id = revision.effective_primary_group_id(segment)
-        if effective_group_id is not None:
-            effective_group = groups.get(effective_group_id)
-            if effective_group is not None:
-                label = display_speaker_label(effective_group.label_snapshot)
-        lines.append(f"{label}: {segment.text}")
-    return "\n".join(lines) + "\n"
+def _transcript_text_export(
+    revision: TranscriptRevision, start_times: dict[str, int] | None = None,
+    *, legacy_timings: dict[str, tuple[int, int]] | None = None,
+) -> str:
+    """Публикует те же реплики и подписи, что и редактор."""
+    paragraphs = ["Транскрипция"]
+    for turn in transcript_turns(revision, legacy_timings):
+        start_ms = turn.start_ms
+        if start_ms is None:
+            start_ms = (start_times or {}).get(turn.segments[0].source_segment_id)
+        prefix = ""
+        if isinstance(start_ms, int) and not isinstance(start_ms, bool) and start_ms >= 0:
+            total_seconds = start_ms // 1000
+            hours, remainder = divmod(total_seconds, 3600)
+            minutes, seconds = divmod(remainder, 60)
+            timestamp = (
+                f"{hours:02}:{minutes:02}:{seconds:02}" if hours
+                else f"{minutes:02}:{seconds:02}"
+            )
+            prefix = timestamp + " "
+        content = " ".join(" ".join(segment.text.split()) for segment in turn.segments)
+        paragraphs.append(f"{prefix}{turn.label}: {content}")
+    return "\n\n".join(paragraphs) + "\n"
 
 
 def _cleaning_projection(info: CleanDraftInfo | None) -> dict[str, object]:
@@ -316,7 +377,7 @@ def get_current_transcript(
     except Exception as error:
         raise _translate_editor_error(error) from error
     return {
-        **_revision_projection(revision),
+        **_revision_projection(revision, request),
         "view": _view_projection(
             preference=preference,
             requested_view=requested_view,
@@ -386,17 +447,25 @@ def export_current_transcript(
     job_id: str,
     session: SessionDependency,
     format: Literal["txt"] = Query(default="txt"),
+    view: Literal["clean", "raw"] | None = Query(default=None),
 ) -> Response:
     """Скачивает читаемый текст актуальной ревизии только владельцу задания."""
 
     del format
     _require_owned_job(request, job_id=job_id, owner_id=session.user_id)
     try:
-        revision = _editor(request).get_current_revision(owner_id=session.user_id, job_id=job_id)
+        editor = _editor(request)
+        revision = (
+            editor.get_baseline_revision(owner_id=session.user_id, job_id=job_id)
+            if view == "raw"
+            else editor.get_current_revision(owner_id=session.user_id, job_id=job_id)
+        )
     except Exception as error:
         raise _translate_editor_error(error) from error
     return Response(
-        content=_transcript_text_export(revision),
+        content=_transcript_text_export(
+            revision, legacy_timings=_legacy_timings(request, revision),
+        ),
         media_type="text/plain; charset=utf-8",
         headers={"Content-Disposition": 'attachment; filename="transcription.txt"'},
     )
@@ -436,7 +505,7 @@ def get_transcript_revision(
         )
     except Exception as error:
         raise _translate_editor_error(error) from error
-    return _revision_projection(revision)
+    return _revision_projection(revision, request)
 
 
 @router.patch("")
@@ -450,10 +519,8 @@ def create_manual_revision(
 
     _require_owned_job(request, job_id=job_id, owner_id=session.user_id)
     try:
-        current = _editor(request).get_current_revision(owner_id=session.user_id, job_id=job_id)
-        profile_ids = {group.speaker_group_id: group.profile_id for group in current.groups}
         group_updates = {
-            group_id: update.to_domain(profile_id=profile_ids.get(group_id))
+            group_id: update.to_domain()
             for group_id, update in payload.group_updates.items()
         }
         revision = _editor(request).create_manual_revision(
@@ -461,13 +528,15 @@ def create_manual_revision(
             job_id=job_id,
             expected_current_revision=payload.expected_revision_number,
             segment_texts=payload.segment_texts,
+            segment_speakers=payload.segment_speakers,
+            turn_boundaries=payload.turn_boundaries,
             group_updates=group_updates,
             created_by=session.user_id,
             comment=payload.comment,
         )
     except Exception as error:
         raise _translate_editor_error(error) from error
-    return _revision_projection(revision)
+    return _revision_projection(revision, request)
 
 
 @router.put("/segments/{source_segment_id}/speaker")
@@ -493,7 +562,7 @@ def assign_segment_speaker(
         )
     except Exception as error:
         raise _translate_editor_error(error) from error
-    return _revision_projection(revision)
+    return _revision_projection(revision, request)
 
 
 @router.post("/groups/{speaker_group_id}/identity")
@@ -529,7 +598,28 @@ def assign_speaker_group_identity(
         target_type="speaker",
         target_id=speaker.id,
     )
-    return _revision_projection(revision)
+    return _revision_projection(revision, request)
+
+
+@router.post("/groups/{speaker_group_id}/voice-suggestion")
+def review_voice_suggestion(
+    request: Request,
+    job_id: str,
+    speaker_group_id: str,
+    payload: VoiceSuggestionRequest,
+    session: CsrfSessionDependency,
+) -> dict[str, object]:
+    _require_owned_job(request, job_id=job_id, owner_id=session.user_id)
+    try:
+        revision = _editor(request).review_voice_suggestion(
+            owner_id=session.user_id, job_id=job_id, speaker_group_id=speaker_group_id,
+            expected_current_revision=payload.expected_revision_number,
+            confirm=payload.decision == "confirm",
+            voice_directory_repository=request.app.state.voice_directory_repository,
+        )
+    except Exception as error:
+        raise _translate_speaker_identity_error(error) from error
+    return _revision_projection(revision, request)
 
 
 @router.post("/restore")
@@ -553,7 +643,7 @@ def restore_transcript_revision(
         )
     except Exception as error:
         raise _translate_editor_error(error) from error
-    return _revision_projection(revision)
+    return _revision_projection(revision, request)
 
 
 @router.post("/groups/merge")
@@ -578,7 +668,7 @@ def merge_speaker_groups(
         )
     except Exception as error:
         raise _translate_editor_error(error) from error
-    return _revision_projection(revision)
+    return _revision_projection(revision, request)
 
 
 @router.post("/groups/unmerge")
@@ -602,4 +692,4 @@ def unmerge_speaker_group(
         )
     except Exception as error:
         raise _translate_editor_error(error) from error
-    return _revision_projection(revision)
+    return _revision_projection(revision, request)

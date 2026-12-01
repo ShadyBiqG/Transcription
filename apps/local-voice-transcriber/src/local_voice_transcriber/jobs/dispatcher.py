@@ -10,6 +10,7 @@ import traceback
 from collections.abc import Callable
 from typing import Literal, Protocol
 
+from ..resources import resource_lease_context
 from .models import Job, JobRun
 from .repository import JobRepository
 
@@ -114,15 +115,27 @@ class OneWorkerDispatcher:
         # к очереди. Это также исключает гонку между mark_ready() и /ready.
         self._set_state("running")
         job, run = claimed
-        heartbeat = asyncio.create_task(self._heartbeat(run.id), name=f"next-heartbeat-{run.id}")
+        lease_lost = asyncio.Event()
+        heartbeat = asyncio.create_task(
+            self._heartbeat(run.id, lease_lost), name=f"next-heartbeat-{run.id}"
+        )
         try:
-            await self._processor.process(
-                job,
-                run,
-                lambda: self._stop_event.is_set() or self._repository.cancel_requested(run.id),
-            )
+            with resource_lease_context(
+                self._repository.resource_owner_id(run.id, self._worker_id)
+            ):
+                await self._processor.process(
+                    job,
+                    run,
+                    lambda: self._stop_event.is_set() or lease_lost.is_set()
+                    or self._repository.cancel_requested(run.id),
+                )
             if self._repository.cancel_requested(run.id) or self._stop_event.is_set():
                 self._repository.mark_cancelled(run_id=run.id, worker_id=self._worker_id)
+            elif lease_lost.is_set():
+                self._repository.mark_failed(
+                    run_id=run.id, worker_id=self._worker_id,
+                    error_code="resource_heartbeat_lost",
+                )
             else:
                 self._repository.mark_ready(run_id=run.id, worker_id=self._worker_id)
         except Exception as error:
@@ -131,7 +144,9 @@ class OneWorkerDispatcher:
                 self._repository.mark_cancelled(run_id=run.id, worker_id=self._worker_id)
             else:
                 self._repository.mark_failed(
-                    run_id=run.id, worker_id=self._worker_id, error_code="worker_processing_error"
+                    run_id=run.id, worker_id=self._worker_id,
+                    error_code=("resource_heartbeat_lost" if lease_lost.is_set()
+                                else "worker_processing_error"),
                 )
         finally:
             heartbeat.cancel()
@@ -173,11 +188,23 @@ class OneWorkerDispatcher:
         except TimeoutError:
             pass
 
-    async def _heartbeat(self, run_id: str) -> None:
+    async def _heartbeat(self, run_id: str, lease_lost: asyncio.Event | None = None) -> None:
         period = max(self._lease_seconds / 3, 0.1)
         while True:
             await asyncio.sleep(period)
-            if not self._repository.heartbeat(
-                run_id=run_id, worker_id=self._worker_id, lease_seconds=self._lease_seconds
-            ):
+            try:
+                renewed = self._repository.heartbeat(
+                    run_id=run_id, worker_id=self._worker_id, lease_seconds=self._lease_seconds
+                )
+            except sqlite3.Error:
+                if self._repository.resource_arbiter is None:
+                    raise
+                renewed = False
+            if not renewed:
+                if self._repository.resource_arbiter is not None and lease_lost is not None:
+                    # A live controller still blocks alternate admission after TTL.
+                    # Cooperatively stop on the next safe pipeline boundary; never
+                    # cancel an asyncio.to_thread while its inference still runs.
+                    lease_lost.set()
+                    self._set_state("degraded")
                 return

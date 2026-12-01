@@ -143,6 +143,33 @@ def test_returns_unknown_when_no_usable_interval_or_candidate_is_too_far() -> No
     assert too_far.selected_profile_id is None
 
 
+def test_far_hits_do_not_inflate_evidence_or_allow_automatic_assignment() -> None:
+    decision = match_speaker_group(
+        [_interval("first"), _interval("second")],
+        [
+            _hit("first", "alex", 0.08), _hit("second", "alex", 0.98),
+            _hit("first", "boris", 0.40), _hit("second", "boris", 0.45),
+        ],
+        _thresholds(),
+    )
+    assert decision.status is VoiceMatchStatus.AMBIGUOUS
+    assert decision.evidence_count == 1
+    assert decision.coverage == 0.5
+
+
+def test_strong_fragments_favoring_different_people_block_automatic_assignment() -> None:
+    decision = match_speaker_group(
+        [_interval("i1"), _interval("i2"), _interval("i3")],
+        [
+            _hit("i1", "alex", 0.08), _hit("i2", "alex", 0.09), _hit("i3", "alex", 0.16),
+            _hit("i1", "boris", 0.34), _hit("i2", "boris", 0.35), _hit("i3", "boris", 0.08),
+        ],
+        _thresholds(),
+    )
+    assert decision.status is VoiceMatchStatus.CANDIDATE
+    assert "разных спикеров" in decision.reason
+
+
 @pytest.mark.parametrize(
     ("hits", "thresholds", "expected_reason"),
     [

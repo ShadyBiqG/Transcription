@@ -8,7 +8,7 @@ import wave
 from collections import defaultdict, deque
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from hashlib import sha256
 from os import getpid
 from pathlib import Path
@@ -20,7 +20,12 @@ from fastapi.responses import FileResponse, JSONResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from .asr import AsrRuntimeError, OfflineAsrAdapter, PackVerificationError
+from .analysis.kimi import KimiAnalysisSettings, KimiConnectionStore
+from .analysis.models import AnalysisError
+from .analysis.repository import AnalysisRepository
+from .analysis.service import AnalysisService
+from .analysis.worker import AnalysisWorker
+from .asr import AsrRuntimeError, PackVerificationError, create_asr_adapter
 from .auth import (
     AdminDependency,
     ApiError,
@@ -42,12 +47,15 @@ from .cleaning import (
 from .config import Settings
 from .database import Database, LastActiveAdminError
 from .diarization import (
+    CommunityDiarizationAdapter,
+    CommunityDiarizationParameters,
     DiarizationInterval,
     DiarizationPackVerificationError,
     DiarizationRuntimeError,
     LocalDiarizationPack,
     SherpaDiarizationAdapter,
 )
+from .diarization.nemotron import NemotronDiarizationAdapter, NemotronDiarizationParameters
 from .editor import AsrBaselinePublisher, EditorRepository
 from .health import health_payload
 from .jobs import JobRepository
@@ -55,12 +63,18 @@ from .jobs.dispatcher import OneWorkerDispatcher
 from .jobs.media import FfmpegNormalizer
 from .jobs.models import JobStatus
 from .jobs.pipeline import AsrJobProcessor
+from .resources import ResourceArbiter
+from .routes.analysis import router as analysis_router
 from .routes.editor import router as editor_router
 from .routes.jobs import router as jobs_router
+from .routes.kimi_settings import KIMI_SETTINGS_PATH
+from .routes.kimi_settings import router as kimi_settings_router
 from .routes.vocabulary import router as vocabulary_router
 from .routes.voice_profiles import router as voice_profiles_router
 from .routes.voice_samples import router as voice_samples_router
-from .runtime import ModelPackManifestError, load_asr_model_packs
+from .runtime import ModelPackManifestError
+from .runtime.inspection import processing_inventory
+from .runtime.profiles import ProfileJobProcessor, load_allowed_profiles
 from .vector_store import ZeusDBVoiceVectorStore
 from .vocabulary import VocabularyRepository, VocabularyService
 from .voice.automatic_matching import (
@@ -172,8 +186,19 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
     application_settings = settings or Settings.from_env()
     database = Database(application_settings.database_path)
-    jobs_repository = JobRepository(application_settings.database_path)
+    resource_arbiter = (
+        ResourceArbiter(application_settings.database_path)
+        if application_settings.analysis.enabled else None
+    )
+    jobs_repository = JobRepository(
+        application_settings.database_path, resource_arbiter=resource_arbiter,
+    )
     editor_repository = EditorRepository(application_settings.database_path)
+    analysis_repository = AnalysisRepository(application_settings.database_path)
+    kimi_connection = KimiConnectionStore(database, application_settings.analysis.artifact_root)
+    analysis_service = AnalysisService(
+        analysis_repository, editor_repository, application_settings.analysis, kimi=kimi_connection,
+    )
     voice_directory_repository = VoiceDirectoryRepository(application_settings.database_path)
     voice_directory_service = VoiceDirectoryService(voice_directory_repository)
     vocabulary_repository = VocabularyRepository(application_settings.database_path)
@@ -183,8 +208,29 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         app.state.database.initialize()
+        active_arbiter = resource_arbiter
+        if active_arbiter is None:
+            # Disabling analysis must not bypass a live child left by a crashed instance.
+            with database.connection() as connection:
+                names = {row[0] for row in connection.execute(
+                    "SELECT name FROM sqlite_master WHERE type='table'",
+                )}
+                pending = any(
+                    name in names and connection.execute(
+                        f"SELECT 1 FROM {name} LIMIT 1",
+                    ).fetchone() is not None
+                    for name in ("next_resource_lease", "next_resource_runtimes")
+                )
+            if pending:
+                active_arbiter = ResourceArbiter(application_settings.database_path)
+                jobs_repository.resource_arbiter = active_arbiter
+                app.state.resource_arbiter = active_arbiter
+        if active_arbiter is not None:
+            active_arbiter.migrate()
         app.state.jobs_repository.migrate()
         app.state.editor_repository.migrate()
+        app.state.analysis_repository.migrate()
+        kimi_connection.migrate()
         app.state.voice_directory_repository.migrate()
         app.state.vocabulary_repository.migrate()
         worker_configuration = _configure_asr_worker(
@@ -208,11 +254,27 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         app.state.asr_ready = dispatcher is not None
         app.state.asr_pack_id = asr_pack_id
         app.state.diagnostic_packs = diagnostic_packs
+        app.state.processing_profiles = (
+            worker_configuration[8] if len(worker_configuration) > 8 else {}
+        )
         app.state.asr_unavailable_reason = asr_reason
         app.state.asr_dispatcher = dispatcher
         app.state.voice_pack_id = voice_pack_id
-        app.state.voice_diarization_ready = voice_pack_id is not None
-        app.state.voice_diarization_reason = voice_reason
+        app.state.diarization_pack_id = diagnostic_packs.get("diarization_pack_id", voice_pack_id)
+        app.state.voice_diarization_ready = app.state.diarization_pack_id is not None
+        app.state.voice_diarization_reason = (
+            None if dispatcher is not None
+            and diagnostic_packs.get("diarization_engine") in {"community-1", "nemotron-3"}
+            else voice_reason
+        )
+        default_inventory = next((
+            profile["inventory"] for profile in app.state.processing_profiles.values()
+            if profile["default"]
+        ), None)
+        app.state.processing_inventory = default_inventory or processing_inventory(
+            application_settings, asr_ready=app.state.asr_ready,
+            voice_ready=app.state.voice_diarization_ready,
+        )
         app.state.voice_embedding_adapter = embedding_adapter
         jobs_root = application_settings.data_dir / "jobs"
         samples_root = application_settings.data_dir / "protected" / "voice-samples"
@@ -253,17 +315,50 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                     )
         if dispatcher is not None:
             dispatcher.start()
+        analysis_worker = None
+        if application_settings.analysis.enabled and active_arbiter is not None:
+            try:
+                application_settings.analysis.validate()
+            except (AnalysisError, ValueError, OSError):
+                # Analysis availability is separate from ASR readiness.
+                app.state.analysis_unavailable_reason = "Локальный AI-анализ не настроен"
+            else:
+                analysis_worker = AnalysisWorker(
+                    analysis_repository, application_settings.analysis, active_arbiter,
+                )
+                app.state.analysis_worker = analysis_worker
+                analysis_worker.start()
+        kimi_worker = AnalysisWorker(
+            analysis_repository,
+            KimiAnalysisSettings(artifact_root=application_settings.analysis.artifact_root),
+            None,
+            kimi=kimi_connection,
+        )
+        kimi_worker.start()
         try:
             yield
         finally:
-            if dispatcher is not None:
-                await dispatcher.stop()
+            try:
+                try:
+                    await kimi_worker.stop()
+                finally:
+                    if analysis_worker is not None:
+                        await analysis_worker.stop()
+            finally:
+                if dispatcher is not None:
+                    await dispatcher.stop()
 
     app = FastAPI(title="Transcription Next", version="0.1.0", lifespan=lifespan)
     app.state.settings = application_settings
     app.state.database = database
     app.state.jobs_repository = jobs_repository
     app.state.editor_repository = editor_repository
+    app.state.resource_arbiter = resource_arbiter
+    app.state.analysis_repository = analysis_repository
+    app.state.analysis_service = analysis_service
+    app.state.analysis_worker = None
+    app.state.kimi_connection = kimi_connection
+    app.state.analysis_unavailable_reason = None
     app.state.voice_directory_repository = voice_directory_repository
     app.state.voice_directory_service = voice_directory_service
     app.state.vocabulary_repository = vocabulary_repository
@@ -273,6 +368,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     app.state.asr_ready = False
     app.state.asr_pack_id = ""
     app.state.diagnostic_packs = {}
+    app.state.processing_profiles = {}
     app.state.asr_unavailable_reason = "Локальный ASR model pack не настроен"
     app.state.asr_dispatcher = None
     app.state.dispatcher_status = lambda: (
@@ -280,6 +376,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
     )
     app.state.voice_pack_id = None
     app.state.voice_diarization_ready = False
+    app.state.diarization_pack_id = None
     app.state.voice_diarization_reason = "Локальный voice pack не настроен"
     app.state.voice_embedding_adapter = None
     app.state.voice_sample_artifact_writer = None
@@ -294,7 +391,16 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         )
 
     @app.exception_handler(RequestValidationError)
-    async def validation_error_handler(_: Request, error: RequestValidationError) -> JSONResponse:
+    async def validation_error_handler(
+        request: Request, error: RequestValidationError,
+    ) -> JSONResponse:
+        # Pydantic errors include the original input, including credential fields.
+        route_path = getattr(request.scope.get("route"), "path", "")
+        if route_path == KIMI_SETTINGS_PATH or request.url.path.rstrip("/") == KIMI_SETTINGS_PATH:
+            return JSONResponse(
+                status_code=422,
+                content={"code": "validation_error", "message": "Проверьте настройки Kimi"},
+            )
         return JSONResponse(
             status_code=422,
             content={
@@ -311,6 +417,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         response = await call_next(request)
         if request.url.path == "/" or request.url.path.startswith("/static/"):
             response.headers["Cache-Control"] = "no-store, max-age=0"
+        route_path = getattr(request.scope.get("route"), "path", request.url.path)
+        if route_path.startswith(KIMI_SETTINGS_PATH):
+            response.headers["Cache-Control"] = "no-store"
         return response
 
     def public_health(*, require_worker: bool = False) -> JSONResponse:
@@ -319,6 +428,9 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             database,
             worker_state=app.state.dispatcher_status(),
             require_worker=require_worker,
+            asr_ready=app.state.asr_ready,
+            voice_index_ready=app.state.voice_index_writer is not None
+            and app.state.voice_index_reason is None,
         )
         return JSONResponse(
             status_code=status.HTTP_200_OK if is_ready else status.HTTP_503_SERVICE_UNAVAILABLE,
@@ -495,7 +607,10 @@ def create_app(settings: Settings | None = None) -> FastAPI:
 
         worker_state = app.state.dispatcher_status()
         health, _ = health_payload(
-            application_settings, database, worker_state=worker_state
+            application_settings, database, worker_state=worker_state,
+            asr_ready=app.state.asr_ready,
+            voice_index_ready=app.state.voice_index_writer is not None
+            and app.state.voice_index_reason is None,
         )
         vector_store_status = vector_store.status()
         users = database.list_users()
@@ -522,7 +637,7 @@ def create_app(settings: Settings | None = None) -> FastAPI:
             },
             "diarization": {
                 "ready": app.state.voice_diarization_ready,
-                "pack_id": app.state.voice_pack_id,
+                "pack_id": app.state.diarization_pack_id,
                 "reason": app.state.voice_diarization_reason,
             },
             "voice_index": {
@@ -531,6 +646,35 @@ def create_app(settings: Settings | None = None) -> FastAPI:
                 "reason": app.state.voice_index_reason,
             },
             "actor_id": admin.user_id,
+        }
+
+    @app.get("/api/v1/processing-profiles", tags=["service"])
+    def processing_profiles(session: SessionDependency) -> dict[str, object]:
+        profiles = app.state.processing_profiles
+        items = [{key: value for key, value in profile.items()
+                  if key in {"id", "label", "engine", "model", "ready", "default"}}
+                 for profile in profiles.values()]
+        running = app.state.dispatcher_status() == "running"
+        for item in items:
+            item["ready"] = item["ready"] and running
+        return {
+            "items": items,
+            "default_profile_id": next((p["id"] for p in items if p["default"]), None),
+        }
+
+    @app.get("/api/v1/admin/processing", tags=["admin"])
+    def admin_processing(admin: AdminDependency) -> dict[str, object]:
+        approved = processing_profiles(admin)
+        return {
+            **app.state.processing_inventory,
+            "profiles": approved["items"],
+            "default_profile_id": approved["default_profile_id"],
+            "profile_inventories": {
+                profile_id: profile["inventory"]
+                for profile_id, profile in app.state.processing_profiles.items()
+            },
+            "worker": app.state.dispatcher_status(),
+            "ready": app.state.asr_ready and app.state.dispatcher_status() == "running",
         }
 
     @app.post("/api/v1/admin/voice-index/reconcile", tags=["admin"])
@@ -570,6 +714,8 @@ def create_app(settings: Settings | None = None) -> FastAPI:
         }
 
     app.include_router(jobs_router)
+    app.include_router(analysis_router)
+    app.include_router(kimi_settings_router)
     app.include_router(editor_router)
     app.include_router(voice_profiles_router)
     app.include_router(voice_samples_router)
@@ -594,31 +740,38 @@ def _configure_asr_worker(
     SherpaVoiceEmbeddingAdapter | None,
     LocalDiarizationPack | None,
     dict[str, str | None],
+    dict[str, dict],
 ]:
     """Собирает worker только из проверенных локальных ресурсов."""
 
     if settings.models_dir is None or settings.asr_manifest_path is None:
         return (
             None, "", "Не задан манифест локального ASR/VAD model pack",
-            None, None, None, None, {},
+            None, None, None, None, {}, {},
         )
     if settings.ffmpeg_path is None:
-        return None, "", "Не задан путь к локальному FFmpeg", None, None, None, None, {}
+        return None, "", "Не задан путь к локальному FFmpeg", None, None, None, None, {}, {}
     if not settings.ffmpeg_path.is_file():
-        return None, "", "Локальный FFmpeg недоступен", None, None, None, None, {}
+        return None, "", "Локальный FFmpeg недоступен", None, None, None, None, {}, {}
     try:
-        packs = load_asr_model_packs(settings.asr_manifest_path, models_root=settings.models_dir)
-        asr_adapter = OfflineAsrAdapter(
-            packs.asr,
+        approved_packs = load_allowed_profiles(
+            settings.asr_manifest_path, settings.allowed_asr_manifests,
             models_root=settings.models_dir,
-            language=packs.language,
-            vad_pack=packs.vad,
         )
-        asr_adapter.preflight()
+        packs = approved_packs[0]
+        adapters = {}
+        for candidate in approved_packs:
+            adapter = create_asr_adapter(
+                candidate, models_root=settings.models_dir,
+                device=settings.asr_device, compute_type=settings.asr_compute_type,
+                batch_size=settings.asr_batch_size, threads=settings.asr_threads,
+            )
+            adapter.preflight()
+            adapters[candidate.asr.pack_id] = adapter
     except (AsrRuntimeError, ModelPackManifestError, PackVerificationError):
         return (
             None, "", "Локальный ASR/VAD model pack не прошёл проверку",
-            None, None, None, None, {},
+            None, None, None, None, {}, {},
         )
     diarizer = None
     embedding_adapter = None
@@ -656,6 +809,7 @@ def _configure_asr_worker(
                     embedding_adapter=embedding_adapter,
                     voice_pack_id=voice_pack_id,
                     thresholds=settings.voice_matching_thresholds,
+                    auto_assign_profile_ids=settings.voice_auto_assign_profile_ids,
                 )
             voice_reason = None
         except (
@@ -670,22 +824,82 @@ def _configure_asr_worker(
             voice_matcher = None
             voice_reason = "Локальный voice pack не прошёл проверку"
     normalizer = FfmpegNormalizer(settings.ffmpeg_path, jobs_root=settings.data_dir / "jobs")
-    processor = AsrJobProcessor(
-        repository,
-        normalizer,
-        asr_adapter,
-        jobs_root=settings.data_dir / "jobs",
-        publisher=AsrBaselinePublisher(
+    processors = {}
+    profile_registry = {}
+    for candidate in approved_packs:
+        profile_diarizer = diarizer
+        if candidate.diarization_engine == "community-1":
+            if candidate.community_diarization is None:
+                return (
+                    None, "", "Не настроен локальный Community-1 model pack",
+                    None, None, None, None, {}, {},
+                )
+            try:
+                profile_diarizer = CommunityDiarizationAdapter(
+                    candidate.community_diarization,
+                    models_root=settings.models_dir,
+                    audio_root=settings.data_dir / "jobs",
+                    parameters=CommunityDiarizationParameters(
+                        device=settings.diarization_device,
+                        threads=settings.diarization_threads,
+                        num_speakers=settings.diarization_num_speakers,
+                        min_speakers=settings.diarization_min_speakers,
+                        max_speakers=settings.diarization_max_speakers,
+                    ),
+                )
+                profile_diarizer.preflight()
+            except (DiarizationPackVerificationError, DiarizationRuntimeError, ValueError):
+                return (
+                    None, "", "Локальный Community-1 model pack не прошёл проверку",
+                    None, None, None, None, {}, {},
+                )
+        elif candidate.diarization_engine == "nemotron-3":
+            if candidate.nemotron_diarization is None:
+                return (
+                    None, "", "Не настроен локальный Nemotron 3 model pack",
+                    None, None, None, None, {}, {},
+                )
+            try:
+                profile_diarizer = NemotronDiarizationAdapter(
+                    candidate.nemotron_diarization,
+                    models_root=settings.models_dir,
+                    audio_root=settings.data_dir / "jobs",
+                    parameters=NemotronDiarizationParameters(),
+                )
+                profile_diarizer.preflight()
+            except (DiarizationPackVerificationError, DiarizationRuntimeError, ValueError):
+                return (
+                    None, "", "Локальный Nemotron 3 model pack не прошёл проверку",
+                    None, None, None, None, {}, {},
+                )
+        profile_registry[candidate.profile_id] = {
+            "id": candidate.profile_id, "label": _processing_profile_label(candidate),
+            "engine": candidate.engine, "model": candidate.asr.model_name,
+            "ready": True, "default": candidate is packs,
+            "diagnostics": _profile_diagnostics(candidate, settings, voice_pack_id),
+            "inventory": processing_inventory(
+                settings, asr_ready=True, voice_ready=voice_pack_id is not None, packs=candidate,
+            ),
+        }
+        processors[candidate.asr.pack_id] = AsrJobProcessor(
             repository,
-            editor_repository,
-            active_profile_label=lambda profile_id: voice_directory_service.require_active_profile(
-                profile_id
-            ).display_name,
-            cleaner=_configured_transcript_cleaner(settings),
-        ),
-        diarizer=diarizer,
-        voice_matcher=voice_matcher,
-    )
+            normalizer,
+            adapters[candidate.asr.pack_id],
+            jobs_root=settings.data_dir / "jobs",
+            publisher=AsrBaselinePublisher(
+                repository,
+                editor_repository,
+                active_profile_label=lambda profile_id: (
+                    voice_directory_service.require_active_profile(profile_id).display_name
+                ),
+                cleaner=_configured_transcript_cleaner(
+                    settings, resource_arbiter=getattr(repository, "resource_arbiter", None),
+                ),
+            ),
+            diarizer=profile_diarizer,
+            voice_matcher=voice_matcher,
+        )
+    processor = ProfileJobProcessor(processors)
     dispatcher = OneWorkerDispatcher(
         repository,
         processor,
@@ -699,20 +913,85 @@ def _configure_asr_worker(
         voice_reason,
         embedding_adapter,
         diarization_pack,
-        {
-            "asr_model": packs.asr.model_name,
-            "asr_pack_id": packs.asr.pack_id,
-            "vad_pack_id": packs.vad.pack_id if packs.vad is not None else None,
-            "voice_pack_id": voice_pack_id,
-        },
+        _profile_diagnostics(packs, settings, voice_pack_id),
+        profile_registry,
     )
 
 
-def _configured_transcript_cleaner(settings: Settings) -> TranscriptCleaner:
-    """Собирает только локальный optional cleaner с безусловным offline fallback.
+def _processing_profile_label(packs) -> str:
+    model = packs.asr.model_name.rsplit("/", 1)[-1]
+    if packs.engine == "whisperx" and packs.diarization_engine == "nemotron-3":
+        return "WhisperX · Nemotron 3 (спикеры)"
+    if packs.engine == "whisperx":
+        return (
+            "WhisperX · Whisper large-v3-turbo" if "large-v3-turbo" in model
+            else "WhisperX"
+        )
+    if model == "gigaam-v3-rnnt":
+        return "GigaAM v3 RNN-T"
+    return "Локальный профиль распознавания"
 
-    Штатный установщик намеренно не запускает отдельный процесс llama.cpp, поэтому
-    даже включённая, но неполная конфигурация никогда не делает ASR job ошибочным.
+
+def _profile_diagnostics(packs, settings: Settings, voice_pack_id: str | None) -> dict:
+    return {
+        "profile_id": packs.profile_id,
+        "asr_engine": packs.engine,
+        "device": settings.asr_device if packs.engine == "whisperx" else "cpu",
+        "compute_type": settings.asr_compute_type if packs.engine == "whisperx" else "onnx",
+        "asr_model": (
+            packs.asr.model_name.rsplit("/", 1)[-1]
+            if packs.engine == "whisperx" else packs.asr.model_name
+        ),
+        "asr_pack_id": packs.asr.pack_id,
+        "vad_pack_id": packs.vad.pack_id if packs.vad is not None else None,
+        "voice_pack_id": voice_pack_id,
+        "diarization_engine": packs.diarization_engine,
+        "diarization_device": ("cpu" if packs.diarization_engine == "nemotron-3"
+                               else settings.diarization_device),
+        "diarization_preset": "v3-offline" if packs.diarization_engine == "nemotron-3" else None,
+        "diarization_exclusive_policy": (
+            "derived_earliest_active_turn_then_label"
+            if packs.diarization_engine == "nemotron-3" else None
+        ),
+        "diarization_pack_id": (
+            packs.nemotron_diarization.pack_id if packs.nemotron_diarization is not None
+            else packs.community_diarization.pack_id if packs.community_diarization is not None
+            else voice_pack_id
+        ),
+        "processing_config": {
+            "batch_size": settings.asr_batch_size if packs.engine == "whisperx" else None,
+            "threads": settings.asr_threads if packs.engine == "whisperx" else None,
+            "vad_onset": packs.vad_onset if packs.engine == "whisperx" else None,
+            "vad_offset": packs.vad_offset if packs.engine == "whisperx" else None,
+            "chunk_size": packs.chunk_size if packs.engine == "whisperx" else None,
+            "diarization_threads": (
+                settings.diarization_threads if packs.diarization_engine == "community-1"
+                else None if packs.diarization_engine == "nemotron-3" else 1
+            ),
+            "diarization_num_speakers": (
+                settings.diarization_num_speakers
+                if packs.diarization_engine == "community-1" else None
+            ),
+            "diarization_min_speakers": (
+                settings.diarization_min_speakers
+                if packs.diarization_engine == "community-1" else None
+            ),
+            "diarization_max_speakers": (
+                settings.diarization_max_speakers
+                if packs.diarization_engine == "community-1" else None
+            ),
+        },
+    }
+
+
+def _configured_transcript_cleaner(
+    settings: Settings, *, resource_arbiter: ResourceArbiter | None = None,
+) -> TranscriptCleaner:
+    """Preserve deletion rules; coordinate owned LLM runtime when analysis is enabled.
+
+    Incomplete cleaner configuration keeps its deterministic fallback. With the
+    arbiter enabled, failure to stop an owned runtime is a fatal resource error;
+    it must not be hidden by the normal inference-error fallback.
     """
 
     fallback = RuleBasedDeletionCleaner()
@@ -725,10 +1004,36 @@ def _configured_transcript_cleaner(settings: Settings) -> TranscriptCleaner:
         or not settings.cleaner_llama_server_path.is_file()
     ):
         return FallbackTranscriptCleaner(fallback)
-    return FallbackTranscriptCleaner(
+    if settings.analysis.enabled:
+        from .cleaning.local_llm import ResourceAwareCleaner
+        from .cleaning.managed import ManagedTranscriptCleaner
+
+        arbiter = resource_arbiter or ResourceArbiter(settings.database_path)
+        cleaner_settings = replace(
+            settings.analysis, runtime_executable=settings.cleaner_llama_server_path,
+            model_path=settings.cleaner_model_path, model_id="local-transcript-cleaner",
+            model_sha256=None,
+        )
+        return ResourceAwareCleaner(
+            FallbackTranscriptCleaner(
+                fallback, primary=ManagedTranscriptCleaner(cleaner_settings, arbiter),
+            ),
+            arbiter,
+            wait_timeout_seconds=settings.analysis.request_timeout_seconds,
+        )
+    cleaner = FallbackTranscriptCleaner(
         fallback,
         primary=LocalLlamaCppDeletionCleaner(settings.cleaner_endpoint),
     )
+    if resource_arbiter is not None:
+        from .cleaning.local_llm import ResourceAwareCleaner
+
+        # A residual guard remains authoritative even after analysis is disabled.
+        return ResourceAwareCleaner(
+            cleaner, resource_arbiter,
+            wait_timeout_seconds=settings.analysis.request_timeout_seconds,
+        )
+    return cleaner
 
 
 def _voice_pack_digest(pack: LocalDiarizationPack) -> str:
@@ -760,6 +1065,7 @@ class _RuntimeVoiceMatcher:
     embedding_adapter: SherpaVoiceEmbeddingAdapter
     voice_pack_id: str
     thresholds: MatchingThresholds
+    auto_assign_profile_ids: frozenset[str] = frozenset()
 
     def match_groups(
         self,
@@ -769,15 +1075,6 @@ class _RuntimeVoiceMatcher:
     ) -> tuple[AutomaticSpeakerGroupMatch, ...]:
         """Не даёт сбою справочника прервать публикацию личного транскрипта."""
 
-        auto_assign_profile_ids = frozenset()
-        try:
-            if self.thresholds.calibrated and self.thresholds.auto_assign_enabled:
-                auto_assign_profile_ids = frozenset(
-                    profile.id for profile in self.repository.list_shared_profiles()
-                )
-        except Exception:
-            # Основной сервис превратит недоступность directory в UNKNOWN.
-            pass
         service = AutomaticVoiceMatchingService(
             repository=self.repository,
             vector_index=self.vector_index,
@@ -789,7 +1086,7 @@ class _RuntimeVoiceMatcher:
             config=AutomaticVoiceMatchingConfig(
                 voice_pack_id=self.voice_pack_id,
                 thresholds=self.thresholds,
-                auto_assign_profile_ids=auto_assign_profile_ids,
+                auto_assign_profile_ids=self.auto_assign_profile_ids,
             ),
         )
         return service.match_groups(

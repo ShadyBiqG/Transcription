@@ -113,6 +113,7 @@ class VoiceDirectoryService:
         source_group_id: str | None = None,
         source_interval_id: str | None = None,
         retention_until: str | None = None,
+        expected_editor_revision_id: str | None = None,
     ) -> VoiceSampleEnrollment:
         """Ставит в очередь создание reference sample только по явному действию.
 
@@ -141,6 +142,7 @@ class VoiceDirectoryService:
             source_group_id=source_group_id,
             source_interval_id=source_interval_id,
             retention_until=retention_until,
+            expected_editor_revision_id=expected_editor_revision_id,
         )
 
     def archive_profile(

@@ -1,10 +1,14 @@
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 from conftest import login, register
 from fastapi.testclient import TestClient
 
+from local_voice_transcriber.asr import AsrRecognition, AsrSegment
 from local_voice_transcriber.editor import GroupSnapshot, SourceSegmentSnapshot
+from local_voice_transcriber.jobs.models import JobStage
 
 
 def _headers(client: TestClient) -> dict[str, str]:
@@ -125,6 +129,86 @@ def _mark_ready(client: TestClient, job_id: str, *, run_id: str = "ready-run") -
     return run.id
 
 
+def test_owner_reads_asr_before_diarization_without_creating_editor_revision(
+    client: TestClient,
+) -> None:
+    register(client, "preview-owner")
+    login(client, "preview-owner")
+    job_id = _create_job(client)
+    repository = client.app.state.jobs_repository
+    run = repository.create_run(
+        run_id="preview-run", job_id=job_id, request_id="preview-request",
+        asr_pack_id="test-pack",
+    )
+    assert repository.claim_next_run(worker_id="preview-worker", lease_seconds=60)
+    repository.store_asr_recognition(
+        run_id=run.id,
+        recognition=AsrRecognition(language="ru", segments=(AsrSegment(
+            start_ms=148_000, end_ms=150_000, text="Проверим вопрос?",
+            confidence=None, tokens=(), words=(), word_timing_status="unavailable",
+        ),)),
+    )
+    repository.stage_manifest(
+        run_id=run.id, worker_id="preview-worker", stage=JobStage.DIARIZING,
+        manifest={"input": "private/path/not-for-client"},
+    )
+
+    response = client.get(f"/api/v1/jobs/{job_id}/source")
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["run_id"] == run.id
+    assert payload["status"] == "processing"
+    assert payload["segments"][0]["text"] == "Проверим вопрос?"
+    assert payload["segments"][0]["start_ms"] == 148_000
+    assert "private/path" not in response.text
+    assert client.get(f"/api/v1/jobs/{job_id}/transcript").status_code == 404
+    assert client.get(f"/api/v1/jobs/{job_id}/transcript/revisions").status_code == 404
+
+    # Preview has exactly the same owner boundary as a finished transcript.
+    with TestClient(client.app) as other:
+        register(other, "preview-other")
+        login(other, "preview-other")
+        assert other.get(f"/api/v1/jobs/{job_id}/source").status_code == 404
+
+
+def test_source_can_pin_original_run_during_retry_and_rejects_other_job_run(
+    logged_in_client: TestClient,
+) -> None:
+    client = logged_in_client
+    repository = client.app.state.jobs_repository
+    job_id = _create_job(client)
+    original = repository.create_run(
+        run_id="original-source", job_id=job_id, request_id="original-request",
+        asr_pack_id="test-pack",
+    )
+    repository.claim_next_run(worker_id="worker", lease_seconds=60)
+    repository.store_asr_recognition(
+        run_id=original.id,
+        recognition=AsrRecognition(language="ru", segments=(AsrSegment(
+            start_ms=100, end_ms=2000, text="Исходный текст.",
+            confidence=None, tokens=(), words=(), word_timing_status="unavailable",
+        ),)),
+    )
+    repository.mark_failed(run_id=original.id, worker_id="worker", error_code="test")
+    current = repository.create_run(
+        run_id="retry-source", job_id=job_id, request_id="retry-request", asr_pack_id="test-pack",
+    )
+    default = client.get(f"/api/v1/jobs/{job_id}/source").json()
+    assert default["run_id"] == current.id
+    assert default["segments"] == []
+    pinned = client.get(f"/api/v1/jobs/{job_id}/source", params={"run_id": original.id})
+    assert pinned.status_code == 200
+    assert pinned.json()["segments"][0]["start_ms"] == 100
+    assert pinned.json()["run_id"] == original.id
+    other_job = _create_job(client)
+    assert client.get(
+        f"/api/v1/jobs/{other_job}/source", params={"run_id": original.id}
+    ).status_code == 404
+    assert client.get(
+        f"/api/v1/jobs/{job_id}/source", params={"run_id": "absent"}
+    ).status_code == 404
+
+
 def test_upload_and_list_are_private(client: TestClient) -> None:
     register(client, "owner")
     login(client, "owner")
@@ -203,6 +287,23 @@ def test_upload_requires_csrf_and_valid_media(client: TestClient) -> None:
     )
     assert invalid.status_code == 422
     assert invalid.json()["code"] == "invalid_media"
+
+
+def test_configured_upload_limit_returns_clear_error_and_leaves_no_job_or_partial_file(
+    logged_in_client: TestClient,
+) -> None:
+    client = logged_in_client
+    client.app.state.settings = replace(client.app.state.settings, max_upload_bytes=8)
+    response = client.post(
+        "/api/v1/jobs", headers=_headers(client),
+        files={"media": ("meeting.webm", _webm(), "video/webm")},
+    )
+    assert response.status_code == 413
+    assert response.json()["code"] == "upload_too_large"
+    assert response.json()["details"] == {"max_upload_bytes": 8}
+    assert "8 байт" in response.json()["message"]
+    assert client.get("/api/v1/jobs").json()["items"] == []
+    assert list((client.app.state.settings.data_dir / "jobs").iterdir()) == []
 
 
 @pytest.mark.parametrize(
@@ -496,6 +597,23 @@ def test_job_list_uses_private_stable_cursor_and_safe_current_run(
         "total_duration_seconds": None,
         "stages": [],
         "asr_model": None,
+        "profile_id": None,
+        "asr_engine": None,
+        "diarization_engine": None,
+        "diarization_pack_id": None,
+        "diarization_device": None,
+        "diarization_preset": None,
+        "diarization_exclusive_policy": None,
+        "device": None,
+        "compute_type": None,
+        "processing_config": {
+            "batch_size": None, "threads": None, "chunk_size": None,
+            "vad_onset": None, "vad_offset": None,
+            "diarization_threads": None, "diarization_num_speakers": None,
+            "diarization_min_speakers": None, "diarization_max_speakers": None,
+            "diarization_segmentation_batch_size": None,
+            "diarization_embedding_batch_size": None,
+        },
         "asr_pack_id": "fake-pack",
         "vad_pack_id": None,
         "voice_pack_id": None,
@@ -550,6 +668,19 @@ def test_run_diagnostics_are_owner_scoped_and_redact_untrusted_pack_values(
             "asr_model": "gigaam-v3",
             "vad_pack_id": "vad-1",
             "asr_pack_id": "C:/private/secret",
+            "diarization_engine": "nemotron-3",
+            "diarization_pack_id": "nemotron-3-diarization-pinned",
+            "diarization_device": "cpu",
+            "diarization_preset": "v3-offline",
+            "diarization_exclusive_policy": "derived_earliest_active_turn_then_label",
+            "processing_config": {
+                "diarization_threads": None,
+                "diarization_num_speakers": True,
+                "diarization_min_speakers": 2.5,
+                "diarization_max_speakers": -1,
+                "diarization_segmentation_batch_size": 8,
+                "ignored_path": "private/path",
+            },
         },
     )
     claimed = repository.claim_next_run(worker_id="worker", lease_seconds=30)
@@ -581,6 +712,18 @@ def test_run_diagnostics_are_owner_scoped_and_redact_untrusted_pack_values(
     assert diagnostics["asr_pack_id"] is None
     assert diagnostics["vad_pack_id"] == "vad-1"
     assert diagnostics["voice_pack_id"] == "voice-pack-1"
+    assert diagnostics["diarization_engine"] == "nemotron-3"
+    assert diagnostics["diarization_pack_id"] == "nemotron-3-diarization-pinned"
+    assert diagnostics["diarization_device"] == "cpu"
+    assert diagnostics["diarization_preset"] == "v3-offline"
+    assert diagnostics["diarization_exclusive_policy"] == "derived_earliest_active_turn_then_label"
+    config = diagnostics["processing_config"]
+    assert config["diarization_threads"] is None
+    assert config["diarization_num_speakers"] is None
+    assert config["diarization_min_speakers"] is None
+    assert config["diarization_max_speakers"] is None
+    assert config["diarization_segmentation_batch_size"] == 8
+    assert "ignored_path" not in config
     assert [event["stage"] for event in diagnostics["stages"]] == [
         "extracting_audio", "asr", "publishing"
     ]

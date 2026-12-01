@@ -28,6 +28,16 @@ class AsrModelPacks:
     asr: LocalModelPack
     vad: LocalModelPack | None
     diarization: LocalDiarizationPack | None
+    engine: str = "onnx-asr"
+    profile_id: str = "gigaam"
+    alignment: LocalModelPack | None = None
+    tokenizer: LocalModelPack | None = None
+    vad_onset: float = 0.5
+    vad_offset: float = 0.363
+    chunk_size: int = 30
+    diarization_engine: str = "sherpa"
+    community_diarization: LocalModelPack | None = None
+    nemotron_diarization: LocalModelPack | None = None
 
 
 def load_asr_model_packs(manifest_path: Path, *, models_root: Path) -> AsrModelPacks:
@@ -44,11 +54,65 @@ def load_asr_model_packs(manifest_path: Path, *, models_root: Path) -> AsrModelP
     vad = None if vad_raw is None else _parse_pack(manifest, field="vad", models_root=root)
     diarization_raw = manifest.get("diarization")
     diarization = (
-        None
-        if diarization_raw is None
-        else _parse_diarization_pack(manifest, models_root=root)
+        None if diarization_raw is None else _parse_diarization_pack(manifest, models_root=root)
     )
-    return AsrModelPacks(language=language, asr=asr, vad=vad, diarization=diarization)
+    engine = manifest.get("engine", "onnx-asr")
+    if engine not in {"onnx-asr", "whisperx"}:
+        raise ModelPackManifestError("Неподдерживаемый движок ASR")
+    profile_id = manifest.get("profile_id", "whisperx-turbo" if engine == "whisperx" else "gigaam")
+    if not isinstance(profile_id, str) or not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,63}", profile_id):
+        raise ModelPackManifestError("Некорректный profile_id")
+    alignment = tokenizer = None
+    if engine == "whisperx":
+        if vad is None:
+            raise ModelPackManifestError("WhisperX требует локальный VAD pack")
+        alignment = _parse_pack(manifest, field="alignment", models_root=root)
+        tokenizer = _parse_pack(manifest, field="tokenizer", models_root=root)
+    options = manifest.get("vad_options", {})
+    if not isinstance(options, dict) or set(options) - {"vad_onset", "vad_offset", "chunk_size"}:
+        raise ModelPackManifestError("Некорректный раздел vad_options")
+    thresholds = []
+    for name, default in (("vad_onset", 0.5), ("vad_offset", 0.363)):
+        value = options.get(name, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not 0 < value < 1:
+            raise ModelPackManifestError(f"{name} должен быть между 0 и 1")
+        thresholds.append(float(value))
+    chunk_size = options.get("chunk_size", 30)
+    if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or not 1 <= chunk_size <= 30:
+        raise ModelPackManifestError("chunk_size должен быть целым числом от 1 до 30")
+    diarization_engine = manifest.get("diarization_engine", "sherpa")
+    if diarization_engine not in {"sherpa", "community-1", "nemotron-3"}:
+        raise ModelPackManifestError("Неподдерживаемый движок диаризации")
+    community_diarization = None
+    if diarization_engine == "community-1":
+        community_diarization = _parse_pack(
+            manifest,
+            field="community_diarization",
+            models_root=root,
+        )
+    nemotron_diarization = None
+    if diarization_engine == "nemotron-3":
+        nemotron_diarization = _parse_pack(
+            manifest,
+            field="nemotron_diarization",
+            models_root=root,
+        )
+    return AsrModelPacks(
+        language=language,
+        asr=asr,
+        vad=vad,
+        diarization=diarization,
+        engine=engine,
+        profile_id=profile_id,
+        alignment=alignment,
+        tokenizer=tokenizer,
+        vad_onset=thresholds[0],
+        vad_offset=thresholds[1],
+        chunk_size=chunk_size,
+        diarization_engine=diarization_engine,
+        community_diarization=community_diarization,
+        nemotron_diarization=nemotron_diarization,
+    )
 
 
 def _read_manifest(path: Path) -> Mapping[str, Any]:

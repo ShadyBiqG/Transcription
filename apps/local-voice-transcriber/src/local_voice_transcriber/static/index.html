@@ -4,22 +4,24 @@
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
     <title>Transcription Next</title>
-    <link rel="stylesheet" href="/static/styles.css?v=20261023-reader-first-1">
+    <link rel="stylesheet" href="/static/styles.css?v=20261123-record-navigation">
+    <link rel="stylesheet" href="/static/analysis.css?v=20261123-record-navigation">
   </head>
   <body>
     <main class="shell">
       <header class="topbar">
         <div class="brand" id="go-to-jobs" role="button" tabindex="0" aria-label="Перейти к записям" title="К записям"><span class="brand-mark" aria-hidden="true">⌁</span><h1>Transcription Next</h1></div>
+        <nav id="workspace-navigation" class="workspace-navigation" aria-label="Разделы приложения" hidden>
+          <button type="button" class="menu-item" data-view="jobs">Записи</button>
+          <button type="button" class="menu-item" data-view="vocabulary">Словарь</button>
+          <button type="button" class="menu-item admin-only" data-view="admin" hidden>Администрирование</button>
+        </nav>
         <div class="topbar-actions">
           <button type="button" class="add-recording-button" id="add-recording-button" hidden aria-label="Добавить запись" title="Добавить запись"><span aria-hidden="true">+</span><span class="add-recording-label">Добавить</span></button>
           <details class="workspace-menu" id="workspace-menu" hidden>
             <summary aria-label="Открыть меню" title="Меню"><span aria-hidden="true">⋮</span></summary>
             <div class="workspace-menu-panel">
               <p class="session" id="session-state">Проверяем сессию…</p>
-              <button type="button" class="menu-item" data-view="jobs">Записи</button>
-              <button type="button" class="menu-item" data-view="vocabulary">Словарь</button>
-              <button type="button" class="menu-item admin-only" data-view="admin" hidden>Администрирование</button>
-              <hr>
               <button type="button" class="menu-item" id="logout-button">Выйти</button>
             </div>
           </details>
@@ -58,7 +60,7 @@
           <form id="upload-form" class="upload-form job-draft card" hidden>
             <input id="media-input" name="media" type="file" accept=".webm,.mp3,.wav,.m4a,.aac,.ogg,.opus,.mp4,.mov,video/webm,audio/webm,audio/mpeg,audio/wav,audio/mp4,audio/aac,audio/ogg,video/mp4,video/quicktime" required>
             <div class="job-file-icon" aria-hidden="true">♫</div>
-            <div class="draft-detail"><strong id="selected-media" class="selected-media" aria-live="polite">Файл не выбран</strong><small class="upload-hint">Файл обрабатывается только на этом сервере.</small></div>
+            <div class="draft-detail"><strong id="selected-media" class="selected-media" aria-live="polite">Файл не выбран</strong><small class="upload-hint">Распознавание аудио выполняется на этом сервере.</small><label class="processing-profile-field">Модель распознавания аудио<select id="upload-processing-profile" disabled><option value="">Профиль сервера по умолчанию</option></select></label></div>
             <div class="draft-actions">
               <button type="button" id="replace-media-button" class="secondary">Заменить</button>
               <button type="button" id="discard-media-button" class="secondary" aria-label="Убрать выбранный файл" title="Убрать файл">×</button>
@@ -81,20 +83,61 @@
           <div id="vocabulary-list" class="profile-list"></div>
         </section>
         <section class="view" id="editor-view">
-          <div class="view-header editor-view-header"><div><p class="eyebrow">Запись и транскрипция</p><h2 id="editor-title">Транскрипция</h2></div><div class="editor-header-actions"><span class="pill" id="editor-status">Выберите готовую запись</span><button type="button" id="open-speakers-button" class="secondary" disabled>Изменить спикеров</button><button type="button" id="back-to-jobs-button" class="secondary">К записям</button></div></div>
+          <div class="view-header editor-view-header"><div><button type="button" id="back-to-jobs-button" class="record-back">← К записям</button><h2 id="editor-title">Транскрипция</h2></div><div class="editor-header-actions"><span class="pill" id="editor-status">Выберите готовую запись</span><button type="button" id="editor-reprocess-button" class="secondary" hidden>Повторно обработать</button></div></div>
           <div id="editor-conflict" class="notice error" hidden role="alert"><p id="editor-conflict-message"></p><div class="job-actions"><button type="button" id="copy-editor-draft" class="secondary">Скопировать мои правки</button><button type="button" id="reload-editor" class="secondary">Обновить с сервера</button></div></div>
           <div class="editor-layout">
-            <section class="card player-card"><div class="waveform" aria-label="Шкала аудио"><span></span></div><audio id="audio-player" controls preload="metadata"></audio><p id="audio-help" class="audio-help" hidden role="status"></p><div id="subtitle-line" class="subtitle-line">Субтитры появятся после обработки.</div></section>
-            <section class="card transcript-card"><div class="transcript-heading"><div><h3 id="transcript-title">Транскрипция</h3><p class="muted" id="editor-help">Выберите готовую запись.</p></div><div class="transcript-actions"><div class="draft-mode-switch" id="draft-mode-switch" aria-label="Вид транскрипции"><button type="button" id="clean-draft-button" aria-pressed="true">Чистый черновик</button><button type="button" id="raw-draft-button" class="secondary" aria-pressed="false">Дословный оригинал</button></div><button type="button" id="download-text-button" class="secondary" hidden>Скачать .txt</button><button type="button" id="edit-transcript-button" disabled>Редактировать транскрипцию</button><button type="button" id="cancel-editor-button" class="secondary" hidden>Отменить</button><button type="button" id="save-editor-button" hidden disabled>Сохранить правки</button></div></div><div id="clean-draft-status" class="draft-status" hidden></div><div id="transcript-list"><p class="muted">Реплики будут доступны после обработки.</p></div></section>
+            <section class="card player-card"><div class="player-speaker-controls"><strong>Аудио и спикеры</strong><button type="button" id="open-speakers-button" class="secondary" disabled>Изменить спикеров</button></div><div class="waveform" aria-label="Шкала аудио"><span></span></div><audio id="audio-player" controls preload="metadata"></audio><p id="audio-help" class="audio-help" hidden role="status"></p><div id="subtitle-line" class="subtitle-line">Субтитры появятся после обработки.</div></section>
+            <nav class="recording-navigation" aria-label="Разделы записи">
+              <button type="button" id="record-transcript-button" class="secondary" aria-pressed="true" aria-controls="record-transcript">Транскрипция</button>
+              <button type="button" id="record-analysis-button" class="secondary" aria-pressed="false" aria-controls="record-analysis">Итоги встречи</button>
+            </nav>
+            <section class="card transcript-card" id="record-transcript" aria-labelledby="record-transcript-button">
+              <div class="transcript-heading"><div><h3 id="transcript-title">Транскрипция</h3><p class="muted" id="editor-help">Выберите готовую запись.</p></div></div>
+              <div class="transcript-toolbar" aria-label="Действия с транскрипцией">
+                <div class="draft-mode-switch" id="draft-mode-switch" aria-label="Вид транскрипции"><button type="button" id="clean-draft-button" aria-pressed="true">Чистый черновик</button><button type="button" id="raw-draft-button" class="secondary" aria-pressed="false">Дословный оригинал</button></div>
+                <div class="transcript-actions" aria-label="Редактирование и скачивание"><button type="button" id="edit-transcript-button" class="secondary" disabled>Редактировать</button><button type="button" id="cancel-editor-button" class="secondary" hidden>Отменить правки</button><button type="button" id="save-editor-button" hidden disabled>Сохранить правки</button><button type="button" id="download-text-button" class="secondary" hidden>Скачать .txt</button></div>
+              </div>
+              <div id="clean-draft-status" class="draft-status" hidden></div>
+              <div id="transcript-list"><p class="muted">Реплики будут доступны после обработки.</p></div>
+            </section>
+            <section class="card recording-analysis-card" id="record-analysis" aria-labelledby="record-analysis-button" hidden>
+              <p id="record-analysis-empty" class="muted">Итоги можно сформировать после сохранения транскрипции.</p>
+              <div id="meeting-analysis-panel"></div>
+            </section>
           </div>
         </section>
         <section class="view" id="admin-view">
-          <div class="view-header"><div><p class="eyebrow">Учётные записи и технические показатели</p><h2>Администрирование</h2></div><button type="button" id="admin-retry-index">Повторить обновление голосового индекса</button></div>
+          <div class="view-header"><h2>Администрирование</h2><button type="button" id="return-to-recording" class="secondary" hidden>← К итогам записи</button></div>
+          <section class="card admin-overview-card" id="kimi-settings-card" aria-labelledby="kimi-settings-title">
+            <h3 id="kimi-settings-title" tabindex="-1">Kimi для итогов встречи</h3>
+            <form id="kimi-settings-form">
+              <label>Модель <select id="kimi-model"><option value="kimi-k3.1-pro">Kimi K3.1 Pro</option><option value="kimi-k3.1-pro-highspeed">Kimi K3.1 Pro Highspeed</option></select></label>
+              <label>Ключ Kimi API Platform <input id="kimi-api-key" type="password" maxlength="512" autocomplete="new-password" spellcheck="false"></label>
+              <label class="kimi-access-option"><input id="kimi-allow-users" type="checkbox"> Разрешить всем пользователям анализ с ключом сервиса</label>
+              <div class="segment-speaker-actions">
+                <button id="kimi-save" type="submit" disabled>Сохранить</button>
+                <button id="kimi-check" type="button" class="secondary" disabled>Проверить подключение</button>
+                <button id="kimi-delete" type="button" class="secondary" disabled>Удалить ключ</button>
+              </div>
+            </form>
+            <p id="kimi-settings-status" class="muted" role="status"></p>
+          </section>
+          <section class="card admin-overview-card" aria-label="Состояние сервиса"><h3>Состояние сервиса</h3><div id="admin-overview" class="admin-overview" aria-live="polite"></div><button type="button" id="admin-retry-index" class="secondary">Повторить обновление голосового индекса</button></section>
+          <section class="card admin-overview-card" aria-label="Модели распознавания аудио"><h3>Модели распознавания аудио</h3><div id="admin-models" aria-live="polite"></div></section>
           <section class="card admin-users-card"><h3>Пользователи</h3><p class="muted">Роли, состояние учётных записей и количество записей по статусам.</p><div id="admin-users" class="profile-list" aria-live="polite"></div></section>
-          <section class="card admin-overview-card" aria-label="Состояние сервиса"><h3>Состояние сервиса</h3><div id="admin-overview" class="admin-overview" aria-live="polite"></div></section>
         </section>
       </section>
     </main>
+    <dialog id="reprocess-dialog" class="speakers-dialog" aria-labelledby="reprocess-title">
+      <form class="speakers-panel" id="reprocess-form">
+        <header class="speakers-dialog-heading"><h2 id="reprocess-title">Повторно обработать запись</h2><button type="button" id="close-reprocess" class="secondary icon-button" aria-label="Закрыть">×</button></header>
+        <p id="reprocess-recording"></p>
+        <label>Модель распознавания аудио<select id="reprocess-profile"></select></label>
+        <p class="muted">Создастся новый запуск распознавания. Сохранённая транскрипция и итоги встречи останутся доступны.</p>
+        <p id="reprocess-error" class="notice error" role="alert" hidden></p>
+        <button type="submit" id="submit-reprocess">Запустить обработку</button>
+      </form>
+    </dialog>
     <dialog id="speakers-dialog" class="speakers-dialog" aria-labelledby="speakers-dialog-title">
       <section class="speakers-panel">
         <header class="speakers-dialog-heading"><div><p class="eyebrow">Спикеры этой записи</p><h2 id="speakers-dialog-title">Изменить спикеров</h2></div><button type="button" id="close-speakers-button" class="secondary icon-button" aria-label="Закрыть список спикеров" title="Закрыть">×</button></header>
@@ -109,6 +152,20 @@
         <div id="speaker-timeline-list"><p class="muted">Нет выбранного спикера.</p></div>
       </section>
     </dialog>
-    <script src="/static/app.js?v=20261023-reader-first-1" defer></script>
+    <dialog id="segment-speaker-dialog" class="speakers-dialog segment-speaker-dialog" aria-labelledby="segment-speaker-title">
+      <section class="speakers-panel">
+        <header class="speakers-dialog-heading"><h2 id="segment-speaker-title">Спикер одной реплики</h2><button type="button" id="close-segment-speaker" class="secondary icon-button" aria-label="Закрыть выбор спикера">×</button></header>
+        <p class="muted">Изменится только выбранная реплика. Остальные реплики блока останутся без изменений.</p>
+        <label>Реплика<select id="segment-speaker-source"></select></label>
+        <p id="segment-speaker-preview" class="segment-speaker-preview"></p>
+        <button type="button" id="segment-speaker-play" class="secondary">Прослушать реплику</button>
+        <label>Назначить спикера<select id="segment-speaker-target"></select></label>
+        <p id="segment-speaker-error" class="notice error" hidden role="alert"></p>
+        <div class="segment-speaker-actions"><button type="button" id="segment-speaker-reload" class="secondary" hidden>Обновить запись</button><button type="button" id="save-segment-speaker" disabled>Сохранить спикера</button></div>
+      </section>
+    </dialog>
+    <script src="/static/analysis.js?v=20261123-record-navigation" defer></script>
+    <script src="/static/kimi-settings.js?v=20261123-record-navigation" defer></script>
+    <script src="/static/app.js?v=20261123-record-navigation" defer></script>
   </body>
 </html>

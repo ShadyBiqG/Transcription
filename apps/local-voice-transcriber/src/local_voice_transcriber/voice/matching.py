@@ -99,6 +99,16 @@ def match_speaker_group(
             reason="Лучшая distance превышает порог кандидата.",
         )
 
+    top_candidates = tuple(
+        replace(candidate, evidence_count=len(qualified), interval_ids=qualified,
+                coverage=_coverage(qualified, accepted_intervals, group_duration_ms))
+        for candidate in top_candidates
+        if (qualified := _qualifying_intervals(
+            candidate, best_by_interval_profile, thresholds.candidate_max_distance,
+        ))
+    )
+    best = top_candidates[0]
+
     ambiguity_reason = _candidate_gate_failure(best, margin, thresholds)
     if ambiguity_reason is not None:
         return _decision(
@@ -115,6 +125,26 @@ def match_speaker_group(
         )
 
     auto_reason = _auto_assignment_blocker(best, has_overlap, thresholds)
+    auto_support: tuple[str, ...] = ()
+    auto_coverage = 0.0
+    if auto_reason is None and thresholds.auto_max_distance is not None:
+        auto_support = _qualifying_intervals(
+            best, best_by_interval_profile, thresholds.auto_max_distance,
+        )
+        auto_coverage = _coverage(auto_support, accepted_intervals, group_duration_ms)
+        if (len(auto_support) < max(2, thresholds.min_intervals)
+                or auto_coverage < thresholds.min_coverage):
+            auto_reason = "Недостаточно независимых фрагментов для автоматического назначения."
+        elif any(
+            profile_id != best.profile_id
+            and hit.distance <= thresholds.auto_max_distance
+            and (
+                (leader := best_by_interval_profile.get((interval_id, best.profile_id))) is None
+                or hit.distance <= leader.distance
+            )
+            for (interval_id, profile_id), hit in best_by_interval_profile.items()
+        ):
+            auto_reason = "Чистые фрагменты группы указывают на разных спикеров."
     if auto_reason is not None:
         return _decision(
             status=VoiceMatchStatus.CANDIDATE,
@@ -136,10 +166,19 @@ def match_speaker_group(
         best_distance=best.distance,
         second_distance=second.distance if second else None,
         margin=margin,
-        evidence_count=best.evidence_count,
-        coverage=best.coverage,
+        evidence_count=len(auto_support),
+        coverage=auto_coverage,
         has_overlap=has_overlap,
         reason="Пройдены калиброванные условия автоматического назначения.",
+    )
+
+
+def _qualifying_intervals(
+    candidate: VoiceMatchCandidate, hits: dict[tuple[str, str], SearchHit], max_distance: float,
+) -> tuple[str, ...]:
+    return tuple(
+        interval_id for interval_id in candidate.interval_ids
+        if hits[interval_id, candidate.profile_id].distance <= max_distance
     )
 
 

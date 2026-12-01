@@ -17,6 +17,7 @@ def test_default_configuration_uses_app_local_data_root(tmp_path: Path) -> None:
     assert settings.asr_manifest_path is None
     assert settings.ffmpeg_path is None
     assert settings.cleaner_enabled is False
+    assert settings.max_upload_bytes == 0
     assert settings.cleaner_model_path is None
     assert settings.cleaner_llama_server_path is None
     assert settings.cleaner_endpoint is None
@@ -30,6 +31,20 @@ def test_database_path_cannot_escape_candidate_data_root(tmp_path: Path) -> None
             {"NEXT_DATA_DIR": "candidate", "NEXT_DATABASE_PATH": "../legacy.sqlite3"},
             app_root=tmp_path,
         )
+
+
+@pytest.mark.parametrize(
+    "value, expected", [("0", 0), ("1024", 1024), ("10737418240", 10737418240)],
+)
+def test_operator_upload_limit_accepts_zero_or_positive_bytes(tmp_path: Path, value, expected):
+    settings = Settings.from_env({"NEXT_MAX_UPLOAD_BYTES": value}, app_root=tmp_path)
+    assert settings.max_upload_bytes == expected
+
+
+@pytest.mark.parametrize("value", ["-1", "1.5", "", "unlimited"])
+def test_operator_upload_limit_rejects_invalid_values(tmp_path: Path, value):
+    with pytest.raises(ConfigurationError, match="NEXT_MAX_UPLOAD_BYTES"):
+        Settings.from_env({"NEXT_MAX_UPLOAD_BYTES": value}, app_root=tmp_path)
 
 
 def test_zeusdb_path_cannot_escape_candidate_data_root(tmp_path: Path) -> None:
@@ -72,6 +87,7 @@ def test_voice_auto_assignment_requires_explicit_calibrated_thresholds(tmp_path:
             "NEXT_VOICE_MIN_COVERAGE": "0.7",
             "NEXT_VOICE_CALIBRATED": "true",
             "NEXT_VOICE_AUTO_ASSIGN_ENABLED": "true",
+            "NEXT_VOICE_AUTO_ASSIGN_PROFILE_IDS": "profile-one, profile-two,profile-one",
         },
         app_root=tmp_path,
     )
@@ -79,6 +95,7 @@ def test_voice_auto_assignment_requires_explicit_calibrated_thresholds(tmp_path:
     assert settings.voice_matching_thresholds.calibrated is True
     assert settings.voice_matching_thresholds.auto_assign_enabled is True
     assert settings.voice_matching_thresholds.auto_max_distance == 0.2
+    assert settings.voice_auto_assign_profile_ids == frozenset({"profile-one", "profile-two"})
 
 
 def test_voice_auto_threshold_cannot_be_weaker_than_candidate(tmp_path: Path) -> None:

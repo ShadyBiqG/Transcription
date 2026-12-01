@@ -15,6 +15,8 @@ def health_payload(
     *,
     worker_state: WorkerState = "stopped",
     require_worker: bool = False,
+    asr_ready: bool = False,
+    voice_index_ready: bool = False,
 ) -> tuple[dict[str, Any], bool]:
     """Формирует публичный технический статус кандидата."""
 
@@ -22,10 +24,10 @@ def health_payload(
     checks = {
         "database": "ok" if database_ok else "error",
         "worker": worker_state,
-        "model_packs": "not_configured",
-        "voice_index": "not_configured",
+        "model_packs": "ready" if asr_ready else "unavailable",
+        "voice_index": "ready" if voice_index_ready else "unavailable",
     }
-    ready = database_ok and (not require_worker or worker_state == "running")
+    ready = database_ok and (not require_worker or (worker_state == "running" and asr_ready))
     return (
         {
             "status": "ok" if ready else "error",

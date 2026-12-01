@@ -5,6 +5,7 @@ from __future__ import annotations
 import base64
 import binascii
 import json
+import math
 import re
 from collections.abc import Callable
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from uuid import uuid4
 
 from fastapi import APIRouter, File, Header, Query, Request, UploadFile, status
 from fastapi.responses import FileResponse
+from pydantic import BaseModel, ConfigDict, Field
 
 from ..auth import ApiError, CsrfSessionDependency, SessionDependency
 from ..jobs import Job, JobRepository, JobRun, JobStatus
@@ -21,10 +23,14 @@ from ..jobs.repository import InvalidRunState
 from ..vocabulary.suggestions import suggest_for_revision
 
 router = APIRouter(prefix="/api/v1/jobs", tags=["jobs"])
-_MAX_UPLOAD_BYTES = 512 * 1024 * 1024
 _SIGNATURE_WINDOW_BYTES = 64 * 1024
 _MAX_ID3_TAG_BYTES = 16 * 1024 * 1024
 _UPLOAD_FILE = File(...)
+
+
+class RunRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    profile_id: str = Field(min_length=1, max_length=64, pattern=r"^[a-z0-9][a-z0-9_-]*$")
 
 
 @dataclass(frozen=True)
@@ -378,6 +384,23 @@ def _run_diagnostics(run: JobRun) -> dict[str, object]:
     data = run.diagnostics_data or {}
     raw_packs = data.get("packs")
     packs = raw_packs if isinstance(raw_packs, dict) else {}
+    raw_config = packs.get("processing_config")
+    config = raw_config if isinstance(raw_config, dict) else {}
+    safe_config = {}
+    for name in (
+        "batch_size", "threads", "chunk_size", "vad_onset", "vad_offset",
+        "diarization_threads", "diarization_num_speakers", "diarization_min_speakers",
+        "diarization_max_speakers", "diarization_segmentation_batch_size",
+        "diarization_embedding_batch_size",
+    ):
+        value = config.get(name)
+        valid = (
+            isinstance(value, (int, float)) and not isinstance(value, bool)
+            and math.isfinite(value) and value > 0
+        )
+        if name.startswith("diarization_"):
+            valid = valid and isinstance(value, int)
+        safe_config[name] = value if valid else None
     stages = data.get("stages")
     stages = stages if isinstance(stages, dict) else {}
     group_count = None
@@ -432,6 +455,16 @@ def _run_diagnostics(run: JobRun) -> dict[str, object]:
         "queue_duration_seconds": _duration_seconds(run.created_at, run.started_at),
         "total_duration_seconds": _duration_seconds(run.started_at, run.completed_at),
         "stages": events,
+        "profile_id": _safe_pack_name(packs.get("profile_id")),
+        "asr_engine": _safe_pack_name(packs.get("asr_engine")),
+        "diarization_engine": _safe_pack_name(packs.get("diarization_engine")),
+        "diarization_pack_id": _safe_pack_name(packs.get("diarization_pack_id")),
+        "diarization_device": _safe_pack_name(packs.get("diarization_device")),
+        "diarization_preset": _safe_pack_name(packs.get("diarization_preset")),
+        "diarization_exclusive_policy": _safe_pack_name(packs.get("diarization_exclusive_policy")),
+        "device": _safe_pack_name(packs.get("device")),
+        "compute_type": _safe_pack_name(packs.get("compute_type")),
+        "processing_config": safe_config,
         "asr_model": _safe_pack_name(packs.get("asr_model")),
         "asr_pack_id": _safe_pack_name(packs.get("asr_pack_id") or run.asr_pack_id),
         "vad_pack_id": _safe_pack_name(packs.get("vad_pack_id")),
@@ -513,21 +546,27 @@ def _job_directory(request: Request, job: Job) -> Path | None:
     return _safe_descendant(jobs_root, jobs_root / job_id)
 
 
-def _normalized_audio_path(request: Request, *, job: Job, owner_id: str) -> Path | None:
+def _normalized_audio_path(
+    request: Request, *, job: Job, owner_id: str, run_id: str | None = None,
+) -> Path | None:
     """Находит готовый WAV только в каталоге запусков того же приватного задания."""
 
     job_directory = _job_directory(request, job)
     if job_directory is None:
         return None
     for run in _repository(request).list_runs(job_id=job.id, owner_id=owner_id):
-        if run.status is not JobStatus.READY:
+        if run_id is not None and run.id != run_id:
             continue
-        run_id = _safe_path_component(run.id)
-        if run_id is None:
+        if run.status is not JobStatus.READY and not (
+            run_id is not None and _repository(request).source_segments(run.id)
+        ):
+            continue
+        safe_run_id = _safe_path_component(run.id)
+        if safe_run_id is None:
             continue
         normalized = _safe_descendant(
             job_directory,
-            job_directory / "runs" / run_id / "normalized.wav",
+            job_directory / "runs" / safe_run_id / "normalized.wav",
         )
         if normalized is not None and normalized.is_file():
             return normalized
@@ -583,30 +622,41 @@ def _discard_partial_upload(destination: Path) -> None:
         pass
 
 
-async def _save_upload(upload: UploadFile, destination: Path, media_format: _MediaFormat) -> None:
+async def _save_upload(
+    upload: UploadFile, destination: Path, media_format: _MediaFormat, *, max_bytes: int = 0,
+) -> None:
     """Потоково сохраняет upload, проверяя размер и сигнатуру выбранного контейнера."""
 
     written = 0
     signature = b""
+    created_directory = False
     try:
         destination.parent.mkdir(parents=True, exist_ok=False)
+        created_directory = True
         with destination.open("xb") as output:
             while chunk := await upload.read(1024 * 1024):
                 written += len(chunk)
-                if written > _MAX_UPLOAD_BYTES:
+                if max_bytes and written > max_bytes:
                     raise ApiError(
                         413,
                         "upload_too_large",
-                        "Размер файла превышает допустимый лимит",
+                        f"Размер файла превышает установленный оператором лимит: {max_bytes} байт",
+                        {"max_upload_bytes": max_bytes},
                     )
                 if len(signature) < _SIGNATURE_WINDOW_BYTES:
                     signature += chunk[: _SIGNATURE_WINDOW_BYTES - len(signature)]
                 output.write(chunk)
-    except Exception:
-        _discard_partial_upload(destination)
+    except BaseException:
+        if created_directory:
+            _discard_partial_upload(destination)
         raise
     finally:
-        await upload.close()
+        try:
+            await upload.close()
+        except BaseException:
+            if created_directory:
+                _discard_partial_upload(destination)
+            raise
     if written == 0 or not media_format.signature_matches(signature, written):
         _discard_partial_upload(destination)
         raise ApiError(
@@ -633,7 +683,7 @@ async def create_job(
         await media.close()
         raise
     source_path = settings.data_dir / "jobs" / job_id / f"source{media_format.extension}"
-    await _save_upload(media, source_path, media_format)
+    await _save_upload(media, source_path, media_format, max_bytes=settings.max_upload_bytes)
     try:
         job = repository.create_job(
             job_id=job_id,
@@ -712,6 +762,7 @@ def create_run(
     request: Request,
     job_id: str,
     session: CsrfSessionDependency,
+    body: RunRequest | None = None,
     idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
 ) -> dict[str, object]:
     """Ставит новый immutable run в очередь, когда локальный pack готов."""
@@ -728,19 +779,37 @@ def create_run(
         raise ApiError(503, "worker_unavailable", "Локальный обработчик сейчас недоступен")
     if not idempotency_key or len(idempotency_key) > 128:
         raise ApiError(422, "idempotency_key_required", "Передайте заголовок Idempotency-Key")
+    registry = request.app.state.processing_profiles
+    selected = None
+    if body is not None:
+        selected = registry.get(body.profile_id)
+        if selected is None:
+            raise ApiError(422, "profile_not_allowed", "Профиль обработки не разрешён")
+    elif registry:
+        selected = next((profile for profile in registry.values() if profile["default"]), None)
+        if selected is None:
+            raise ApiError(503, "profile_unavailable", "Основной профиль обработки недоступен")
+    if selected is not None and not selected["ready"]:
+        raise ApiError(503, "profile_unavailable", "Профиль обработки недоступен")
+    diagnostics = selected["diagnostics"] if selected else request.app.state.diagnostic_packs
+    asr_pack_id = diagnostics["asr_pack_id"] if selected else request.app.state.asr_pack_id
     try:
         run = repository.create_run(
             run_id=str(uuid4()),
             job_id=job.id,
             request_id=idempotency_key,
-            asr_pack_id=request.app.state.asr_pack_id,
+            asr_pack_id=asr_pack_id,
             voice_pack_id=request.app.state.voice_pack_id,
-            diagnostics_packs=request.app.state.diagnostic_packs,
+            diagnostics_packs=diagnostics,
         )
     except InvalidRunState as error:
         raise ApiError(
             409, "active_run_exists", "Запись уже ожидает обработки или обрабатывается"
         ) from error
+    if run.asr_pack_id != asr_pack_id:
+        raise ApiError(
+            409, "idempotency_profile_conflict", "Этот запрос уже использует другой профиль"
+        )
     return {"run": _run_projection(run)}
 
 
@@ -761,10 +830,20 @@ def cancel_job(request: Request, job_id: str, session: CsrfSessionDependency) ->
 
 
 @router.get("/{job_id}/audio")
-def get_audio(request: Request, job_id: str, session: SessionDependency) -> FileResponse:
+def get_audio(
+    request: Request, job_id: str, session: SessionDependency,
+    run_id: str | None = Query(default=None, min_length=1, max_length=128),
+) -> FileResponse:
     repository = _repository(request)
     job = _find_owned_job(repository, job_id, session.user_id)
-    normalized = _normalized_audio_path(request, job=job, owner_id=session.user_id)
+    if run_id is not None:
+        try:
+            repository.get_run_for_job(run_id=run_id, job_id=job.id, owner_id=session.user_id)
+        except KeyError as error:
+            raise ApiError(404, "not_found", "Запуск задания не найден") from error
+    normalized = _normalized_audio_path(
+        request, job=job, owner_id=session.user_id, run_id=run_id,
+    )
     if normalized is not None:
         return FileResponse(
             normalized,
@@ -785,13 +864,58 @@ def get_audio(request: Request, job_id: str, session: SessionDependency) -> File
 
 
 @router.get("/{job_id}/source")
-def get_source(request: Request, job_id: str, session: SessionDependency) -> dict[str, object]:
+def get_source(
+    request: Request, job_id: str, session: SessionDependency,
+    run_id: str | None = Query(default=None, min_length=1, max_length=128),
+) -> dict[str, object]:
     repository = _repository(request)
     job = _find_owned_job(repository, job_id, session.user_id)
-    if job.current_run_id is None:
-        return {"segments": [], "word_timing_status": "unavailable"}
-    segments = repository.source_segments(job.current_run_id)
+    selected_run_id = run_id or job.current_run_id
+    if selected_run_id is None:
+        return {
+            "segments": [], "word_timing_status": "unavailable",
+            "run_id": None, "status": job.status.value,
+        }
+    try:
+        selected_run = repository.get_run_for_job(
+            run_id=selected_run_id, job_id=job.id, owner_id=session.user_id,
+        )
+    except KeyError as error:
+        raise ApiError(404, "not_found", "Запуск задания не найден") from error
+    segments = repository.source_segments(selected_run_id)
+    try:
+        baseline = request.app.state.editor_repository.get_baseline_revision(
+            owner_id=session.user_id, job_id=job.id,
+        )
+    except KeyError:
+        baseline = None
+    if (
+        baseline is not None and baseline.info.job_run_id == selected_run_id
+        and any(getattr(segment, "raw_asr_segment_id", None) is not None
+                for segment in baseline.segments)
+    ):
+        return {
+            "run_id": selected_run_id, "status": selected_run.status.value,
+            "representation": "derived",
+            "segments": [{
+                "id": segment.source_segment_id, "ordinal": segment.ordinal,
+                "start_ms": segment.start_ms, "end_ms": segment.end_ms,
+                "text": segment.text,
+                "word_timing_status": (
+                    "available" if getattr(segment, "timing_source", None) == "word_alignment"
+                    else "unavailable"
+                ),
+                **{field: getattr(segment, field, None) for field in (
+                    "raw_asr_segment_id", "char_start", "char_end",
+                    "word_start_ordinal", "word_end_ordinal",
+                    "timing_source", "assignment_method",
+                )},
+            } for segment in baseline.segments],
+        }
     return {
+        "run_id": selected_run_id,
+        "status": selected_run.status.value,
+        "representation": "raw",
         "segments": [
             {
                 "id": str(row["id"]),

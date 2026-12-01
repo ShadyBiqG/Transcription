@@ -1,0 +1,29 @@
+.meeting-analysis { min-width: 0; }
+.analysis-toolbar { display: flex; align-items: center; justify-content: space-between; gap: 1rem; flex-wrap: wrap; }
+.analysis-toolbar h3 { margin: 0 0 .3rem; }
+.analysis-toolbar .analysis-revision { margin: 0; color: #526174; font-size: .9rem; }
+.analysis-actions { display: flex; align-items: center; flex-wrap: wrap; gap: .5rem; }
+.meeting-analysis .analysis-actions > button { margin: 0; }
+.analysis-history { margin-top: .85rem; padding-top: .45rem; border-top: 1px solid #dce3ec; }
+.analysis-history summary { cursor: pointer; color: #334e7d; padding: .4rem 0; }
+.analysis-provider { width: min(100%, 24rem); margin-top: .85rem; font-size: .9rem; }
+.analysis-availability { display: flex; flex-wrap: wrap; align-items: center; gap: .45rem .8rem; padding: .65rem .8rem; margin-top: .85rem; border-radius: .65rem; background: #f4f7fb; }
+.analysis-availability p { margin: 0; color: #45556b; }
+.meeting-analysis .analysis-availability button { margin: 0; }
+.analysis-notice { margin: .55rem 0 0; font-size: .88rem; color: #526174; }
+.meeting-analysis > [role="status"]:empty { display: none; }
+.analysis-run { display: flex; align-items: center; gap: .5rem; flex-wrap: wrap; padding: .5rem 0; }
+.analysis-run > span { flex: 1; }
+.analysis-current:not(:empty) { border-top: 1px solid #dce3ec; margin-top: .5rem; }
+.analysis-run-error { width: 100%; margin: 0; color: #9a3c26; font-size: .9rem; }
+.meeting-analysis > p { color: #526174; }
+.meeting-analysis select { max-width: 100%; }
+.meeting-analysis button { margin: .25rem .5rem .25rem 0; }
+.meeting-analysis article { border: 1px solid #dce3ec; border-radius: .7rem; padding: .8rem; margin: .7rem 0; }
+.meeting-analysis blockquote, .analysis-evidence-dialog blockquote { margin: .5rem 0; padding: .5rem .8rem; border-left: 3px solid #ef7f32; white-space: pre-wrap; overflow-wrap: anywhere; }
+.analysis-evidence { padding: .4rem 0; }
+.analysis-evidence a { color: #334e7d; }
+.analysis-evidence-dialog { width: min(42rem, 90vw); border: 1px solid #dce3ec; border-radius: 1rem; padding: 1.5rem; }
+.analysis-evidence-dialog::backdrop { background: #17223966; }
+.analysis-evidence-dialog audio { display: block; width: 100%; margin: 1rem 0; }
+@media (max-width: 640px) { .meeting-analysis > button, .meeting-analysis select { width: 100%; } }

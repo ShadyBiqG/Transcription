@@ -1,0 +1,17 @@
+{
+  "id": "release_decision_and_unknown_owner",
+  "segments": [
+    {"id": "s1", "speaker_id": "sp1", "start_ms": 0, "end_ms": 10000, "text": "Предлагаю выпустить обновление в пятницу. Это пока предложение."},
+    {"id": "s2", "speaker_id": "sp2", "start_ms": 10000, "end_ms": 22000, "text": "В пятницу не успеем. Решили перенести выпуск на понедельник."},
+    {"id": "s3", "speaker_id": "sp1", "start_ms": 22000, "end_ms": 34000, "text": "Я подготовлю инструкцию до четверга. Зафиксируйте это за мной."},
+    {"id": "s4", "speaker_id": "sp2", "start_ms": 34000, "end_ms": 43000, "text": "Ещё нужно проверить резервную копию. Кто это сделает и когда, пока не определили."},
+    {"id": "s5", "speaker_id": "sp1", "start_ms": 43000, "end_ms": 52000, "text": "Стоимость поддержки ещё не согласована. Вернёмся к вопросу отдельно."}
+  ],
+  "checks": [
+    {"name": "Решение о переносе имеет источник", "category": "decisions", "evidence_id": "s2"},
+    {"name": "Пятничное предложение не стало решением", "category": "decisions", "evidence_id": "s1", "absent": true},
+    {"name": "Инструкция назначена sp1 со сроком буквально", "category": "tasks", "evidence_id": "s3", "owner": "sp1", "deadline": "до четверга"},
+    {"name": "Проверка копии без выдуманного исполнителя и срока", "category": "tasks", "evidence_id": "s4", "owner": null, "deadline": null},
+    {"name": "Стоимость осталась открытым вопросом", "category": "open_questions", "evidence_id": "s5"}
+  ]
+}

@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from collections.abc import Iterator, Mapping, Sequence
 from contextlib import contextmanager
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from uuid import uuid4
@@ -28,6 +30,7 @@ from .models import (
     TranscriptRevision,
     TranscriptRevisionInfo,
 )
+from .turns import transcript_turns
 
 
 class EditorRepositoryError(RuntimeError):
@@ -167,6 +170,23 @@ class EditorRepository:
                 CREATE INDEX IF NOT EXISTS next_transcript_clean_drafts_owner_idx
                     ON next_transcript_clean_drafts(job_id, owner_id);
 
+                CREATE TABLE IF NOT EXISTS next_transcript_run_clean_drafts (
+                    job_id TEXT NOT NULL REFERENCES next_editor_jobs(job_id) ON DELETE CASCADE,
+                    owner_id TEXT NOT NULL,
+                    source_revision_id TEXT PRIMARY KEY
+                        REFERENCES next_transcript_revisions(id) ON DELETE RESTRICT,
+                    clean_revision_id TEXT
+                        REFERENCES next_transcript_revisions(id) ON DELETE RESTRICT,
+                    status TEXT NOT NULL CHECK(status IN ('applied', 'unchanged', 'failed')),
+                    reason TEXT,
+                    created_at TEXT NOT NULL
+                );
+                INSERT OR IGNORE INTO next_transcript_run_clean_drafts(
+                    job_id, owner_id, source_revision_id, clean_revision_id,
+                    status, reason, created_at
+                ) SELECT job_id, owner_id, source_revision_id, clean_revision_id,
+                    status, reason, created_at FROM next_transcript_clean_drafts;
+
                 CREATE TABLE IF NOT EXISTS next_transcript_view_selections (
                     job_id TEXT PRIMARY KEY REFERENCES next_editor_jobs(job_id) ON DELETE CASCADE,
                     owner_id TEXT NOT NULL,
@@ -175,6 +195,22 @@ class EditorRepository:
                 );
                 """
             )
+
+            existing_columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(next_revision_segments)")
+            }
+            for name, sql_type in (
+                ("start_ms", "INTEGER"), ("end_ms", "INTEGER"),
+                ("raw_asr_segment_id", "TEXT"), ("char_start", "INTEGER"), ("char_end", "INTEGER"),
+                ("word_start_ordinal", "INTEGER"), ("word_end_ordinal", "INTEGER"),
+                ("timing_source", "TEXT"), ("assignment_method", "TEXT"),
+                ("speech_spans", "TEXT"), ("turn_boundary_before", "TEXT"),
+            ):
+                if name not in existing_columns:
+                    connection.execute(
+                        f"ALTER TABLE next_revision_segments ADD COLUMN {name} {sql_type}"
+                    )
 
     def create_baseline(
         self,
@@ -211,15 +247,27 @@ class EditorRepository:
             existing = connection.execute(
                 """
                 SELECT id, baseline_digest FROM next_transcript_revisions
-                WHERE job_id = ? AND owner_id = ? AND origin = 'baseline'
+                WHERE job_id = ? AND owner_id = ? AND job_run_id = ? AND origin = 'baseline'
                 """,
-                (job_id, owner_id),
+                (job_id, owner_id, job_run_id),
             ).fetchone()
             if existing is not None:
                 if existing["baseline_digest"] == digest:
                     return self._load_revision(connection, str(existing["id"]))
                 raise BaselineAlreadyExistsError(
                     "Исходный результат уже имеет другую baseline-ревизию"
+                )
+            previous = connection.execute(
+                "SELECT id, number FROM next_transcript_revisions "
+                "WHERE job_id = ? AND is_current = 1",
+                (job_id,),
+            ).fetchone()
+            parent_id = str(previous["id"]) if previous is not None else None
+            parent_number = int(previous["number"]) if previous is not None else None
+            if parent_id is not None:
+                connection.execute(
+                    "UPDATE next_transcript_revisions SET is_current = 0 WHERE id = ?",
+                    (parent_id,),
                 )
             revision_id = str(uuid4())
             now = _utc_now()
@@ -229,9 +277,10 @@ class EditorRepository:
                     id, job_id, owner_id, job_run_id, number, parent_id, origin, created_by,
                     expected_parent_number, comment, restored_from_id, baseline_digest, is_current,
                     created_at
-                ) VALUES (?, ?, ?, ?, 1, NULL, 'baseline', ?, NULL, ?, NULL, ?, 1, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, 'baseline', ?, ?, ?, NULL, ?, 1, ?)
                 """,
-                (revision_id, job_id, owner_id, job_run_id, created_by, comment, digest, now),
+                (revision_id, job_id, owner_id, job_run_id, (parent_number or 0) + 1, parent_id,
+                 created_by, parent_number, comment, digest, now),
             )
             self._insert_snapshot(connection, revision_id, normalized_groups, normalized_segments)
             return self._load_revision(connection, revision_id)
@@ -257,6 +306,7 @@ class EditorRepository:
         owner_id: str,
         job_id: str,
         cleaner: TranscriptCleaner,
+        baseline_revision_id: str | None = None,
     ) -> CleanDraftResult:
         """Создаёт одну проверенную automatic-ревизию без изменения baseline.
 
@@ -267,13 +317,16 @@ class EditorRepository:
 
         with self._connection() as connection:
             self._ensure_owned_job(connection, owner_id=owner_id, job_id=job_id)
-            existing = connection.execute(
-                """
-                SELECT * FROM next_transcript_clean_drafts
-                WHERE job_id = ? AND owner_id = ?
-                """,
-                (job_id, owner_id),
-            ).fetchone()
+            if baseline_revision_id is None:
+                baseline_revision_id = str(self._baseline_row(
+                    connection, owner_id=owner_id, job_id=job_id,
+                )["id"])
+            baseline = self._load_owned_revision(
+                connection, owner_id=owner_id, job_id=job_id, revision_id=baseline_revision_id,
+            )
+            if baseline.info.origin != RevisionOrigin.BASELINE:
+                raise ValueError("Очистка требует исходной ревизии")
+            existing = self._clean_draft_row(connection, baseline.info.id)
             if existing is not None:
                 info = _to_clean_draft_info(existing)
                 revision_id = info.clean_revision_id or info.source_revision_id
@@ -281,8 +334,6 @@ class EditorRepository:
                     info=info,
                     revision=self._load_revision(connection, revision_id),
                 )
-            baseline_row = self._baseline_row(connection, owner_id=owner_id, job_id=job_id)
-            baseline = self._load_revision(connection, str(baseline_row["id"]))
             current = self._load_revision(
                 connection,
                 str(self._current_row(connection, owner_id=owner_id, job_id=job_id)["id"]),
@@ -304,13 +355,7 @@ class EditorRepository:
 
         with self._transaction() as connection:
             self._ensure_owned_job(connection, owner_id=owner_id, job_id=job_id)
-            existing = connection.execute(
-                """
-                SELECT * FROM next_transcript_clean_drafts
-                WHERE job_id = ? AND owner_id = ?
-                """,
-                (job_id, owner_id),
-            ).fetchone()
+            existing = self._clean_draft_row(connection, baseline.info.id)
             if existing is not None:
                 info = _to_clean_draft_info(existing)
                 revision_id = info.clean_revision_id or info.source_revision_id
@@ -319,10 +364,6 @@ class EditorRepository:
                     revision=self._load_revision(connection, revision_id),
                 )
 
-            baseline = self._load_revision(
-                connection,
-                str(self._baseline_row(connection, owner_id=owner_id, job_id=job_id)["id"]),
-            )
             current = self._load_revision(
                 connection,
                 str(self._current_row(connection, owner_id=owner_id, job_id=job_id)["id"]),
@@ -376,6 +417,7 @@ class EditorRepository:
                     primary_group_id=segment.primary_group_id,
                     speaker_group_ids=segment.speaker_group_ids,
                     requires_review=segment.requires_review,
+                    **_derived_metadata(segment),
                 )
                 for segment in baseline.segments
             )
@@ -404,14 +446,18 @@ class EditorRepository:
 
         with self._connection() as connection:
             self._ensure_owned_job(connection, owner_id=owner_id, job_id=job_id)
-            row = connection.execute(
-                """
-                SELECT * FROM next_transcript_clean_drafts
-                WHERE job_id = ? AND owner_id = ?
-                """,
-                (job_id, owner_id),
-            ).fetchone()
+            baseline = self._baseline_row(connection, owner_id=owner_id, job_id=job_id)
+            row = self._clean_draft_row(connection, str(baseline["id"]))
         return _to_clean_draft_info(row) if row is not None else None
+
+    @staticmethod
+    def _clean_draft_row(
+        connection: sqlite3.Connection, source_revision_id: str,
+    ) -> sqlite3.Row | None:
+        return connection.execute(
+            "SELECT * FROM next_transcript_run_clean_drafts WHERE source_revision_id = ?",
+            (source_revision_id,),
+        ).fetchone()
 
     def get_selected_view(self, *, owner_id: str, job_id: str) -> str:
         """Возвращает последнее явно выбранное представление текущего пользователя."""
@@ -487,6 +533,8 @@ class EditorRepository:
         job_id: str,
         expected_current_revision: int,
         segment_texts: Mapping[str, str] | None = None,
+        segment_speakers: Mapping[str, str | None] | None = None,
+        turn_boundaries: Mapping[str, str | None] | None = None,
         group_updates: Mapping[str, GroupUpdate] | None = None,
         created_by: str | None = None,
         comment: str | None = None,
@@ -495,6 +543,8 @@ class EditorRepository:
 
         self._validate_actor(owner_id, created_by)
         requested_texts = dict(segment_texts or {})
+        requested_speakers = dict(segment_speakers or {})
+        requested_boundaries = dict(turn_boundaries or {})
         requested_groups = dict(group_updates or {})
         with self._transaction() as connection:
             current = self._require_current(
@@ -506,7 +556,8 @@ class EditorRepository:
             segments = list(current.segments)
             groups = list(current.groups)
             known_segment_ids = {segment.source_segment_id for segment in segments}
-            unknown_segments = set(requested_texts).difference(known_segment_ids)
+            unknown_segments = (requested_texts.keys() | requested_speakers.keys()
+                                | requested_boundaries.keys()) - known_segment_ids
             if unknown_segments:
                 raise KeyError("Изменяемый исходный отрезок не найден")
             known_group_ids = {group.speaker_group_id for group in groups}
@@ -523,14 +574,14 @@ class EditorRepository:
                 raise InvalidGroupOperationError(
                     "Нельзя менять подпись объединённой группы спикера"
                 )
+            valid_target_groups = {group.speaker_group_id for group in groups
+                                   if group.merged_into_group_id is None}
+            if any(group_id is not None and group_id not in valid_target_groups
+                   for group_id in requested_speakers.values()):
+                raise InvalidGroupOperationError("Выберите действующего спикера этой записи")
             segments = [
-                RevisionSegment(
-                    source_segment_id=segment.source_segment_id,
-                    ordinal=segment.ordinal,
-                    text=requested_texts.get(segment.source_segment_id, segment.text),
-                    primary_group_id=segment.primary_group_id,
-                    speaker_group_ids=segment.speaker_group_ids,
-                    requires_review=segment.requires_review,
+                _with_manual_fragment_updates(
+                    segment, requested_texts, requested_speakers, requested_boundaries,
                 )
                 for segment in segments
             ]
@@ -538,6 +589,16 @@ class EditorRepository:
                 _replace_group(group, requested_groups.get(group.speaker_group_id))
                 for group in groups
             ]
+            pending_joins = {segment_id for segment_id, boundary in requested_boundaries.items()
+                             if boundary == "join"}
+            if pending_joins:
+                candidate = replace(current, groups=tuple(groups), segments=tuple(segments))
+                joined = {part.source_segment_id for turn in transcript_turns(candidate)
+                          for part in turn.segments[1:]}
+                if not pending_joins <= joined:
+                    raise InvalidGroupOperationError(
+                        "Объединить можно соседние реплики одного спикера"
+                    )
             return self._append_revision(
                 connection,
                 current=current,
@@ -612,6 +673,48 @@ class EditorRepository:
             )
             return speaker, revision
 
+    def review_voice_suggestion(
+        self,
+        *,
+        owner_id: str,
+        job_id: str,
+        speaker_group_id: str,
+        expected_current_revision: int,
+        confirm: bool,
+        voice_directory_repository: VoiceDirectoryRepository,
+    ) -> TranscriptRevision:
+        """Confirms or dismisses the exact stored candidate without enrolling a sample."""
+        with self._transaction() as connection:
+            current = self._require_current(
+                connection, owner_id=owner_id, job_id=job_id,
+                expected_current_revision=expected_current_revision,
+            )
+            group = next((item for item in current.groups
+                          if item.speaker_group_id == speaker_group_id), None)
+            if group is None:
+                raise KeyError("Группа говорящего не найдена")
+            if (group.assignment_status not in {"candidate", "ambiguous"} or not group.profile_id
+                    or group.merged_into_group_id is not None):
+                raise InvalidGroupOperationError("У этой группы нет предложения для проверки")
+            label = group.label_snapshot
+            if confirm:
+                label = voice_directory_repository.active_profile_name_in_transaction(
+                    connection, group.profile_id,
+                )
+            reviewed = replace(
+                group,
+                label_snapshot=label,
+                profile_id=group.profile_id if confirm else None,
+                assignment_status="confirmed" if confirm else "rejected",
+                provenance="manual",
+            )
+            return self._append_revision(
+                connection, current=current, origin=RevisionOrigin.MANUAL, created_by=owner_id,
+                comment="Голосовое совпадение подтверждено" if confirm else "Совпадение отклонено",
+                groups=tuple(reviewed if item == group else item for item in current.groups),
+                segments=current.segments,
+            )
+
     def restore_revision(
         self,
         *,
@@ -644,6 +747,7 @@ class EditorRepository:
                 groups=target.groups,
                 segments=target.segments,
                 restored_from_id=target.info.id,
+                job_run_id=target.info.job_run_id,
             )
 
     def merge_groups(
@@ -770,11 +874,12 @@ class EditorRepository:
                 SELECT operation.id FROM next_group_merge_operations AS operation
                 JOIN next_transcript_revisions AS revision ON revision.id = operation.revision_id
                 WHERE operation.job_id = ? AND operation.owner_id = ?
+                  AND revision.job_run_id = ?
                   AND operation.source_group_id = ? AND operation.target_group_id = ?
                   AND operation.operation = 'merge' AND operation.reversed_by IS NULL
                 ORDER BY revision.number DESC, operation.id DESC LIMIT 1
                 """,
-                (job_id, owner_id, source_group_id, target_group_id),
+                (job_id, owner_id, current.info.job_run_id, source_group_id, target_group_id),
             ).fetchone()
             operation_id = self._insert_merge_operation(
                 connection,
@@ -816,7 +921,7 @@ class EditorRepository:
         owner_id: str,
         job_id: str,
         source_segment_id: str,
-        speaker_group_id: str,
+        speaker_group_id: str | None,
         expected_current_revision: int,
         created_by: str | None = None,
         comment: str | None = None,
@@ -825,6 +930,7 @@ class EditorRepository:
 
         Исходный ASR baseline остаётся неизменяемым. Целевая группа обязана
         принадлежать этой записи и не может быть поглощённой при объединении.
+        Явный None снимает назначение и связи только в новой ручной ревизии.
         """
 
         self._validate_actor(owner_id, created_by)
@@ -836,33 +942,21 @@ class EditorRepository:
                 expected_current_revision=expected_current_revision,
             )
             groups_by_id = {group.speaker_group_id: group for group in current.groups}
-            target_group = groups_by_id.get(speaker_group_id)
-            if target_group is None:
-                raise KeyError("Группа спикера не найдена")
-            if target_group.merged_into_group_id is not None:
-                raise InvalidGroupOperationError(
-                    "Нельзя назначить реплику на объединённую группу спикера"
-                )
+            if speaker_group_id is not None:
+                target_group = groups_by_id.get(speaker_group_id)
+                if target_group is None:
+                    raise KeyError("Группа спикера не найдена")
+                if target_group.merged_into_group_id is not None:
+                    raise InvalidGroupOperationError(
+                        "Нельзя назначить реплику на объединённую группу спикера"
+                    )
             if not any(
                 segment.source_segment_id == source_segment_id for segment in current.segments
             ):
                 raise KeyError("Отрезок транскрипции не найден")
             segments = tuple(
-                RevisionSegment(
-                    source_segment_id=segment.source_segment_id,
-                    ordinal=segment.ordinal,
-                    text=segment.text,
-                    primary_group_id=(
-                        speaker_group_id
-                        if segment.source_segment_id == source_segment_id
-                        else segment.primary_group_id
-                    ),
-                    speaker_group_ids=(
-                        tuple(dict.fromkeys((*segment.speaker_group_ids, speaker_group_id)))
-                        if segment.source_segment_id == source_segment_id
-                        else segment.speaker_group_ids
-                    ),
-                    requires_review=segment.requires_review,
+                _with_manual_fragment_updates(
+                    segment, {}, {source_segment_id: speaker_group_id}, {},
                 )
                 for segment in current.segments
             )
@@ -871,7 +965,10 @@ class EditorRepository:
                 current=current,
                 origin=RevisionOrigin.MANUAL,
                 created_by=created_by,
-                comment=comment or "Изменён спикер реплики",
+                comment=comment or (
+                    "Изменён спикер реплики" if speaker_group_id is not None
+                    else "Снято назначение спикера реплики"
+                ),
                 groups=current.groups,
                 segments=segments,
             )
@@ -910,7 +1007,7 @@ class EditorRepository:
         created_at = _utc_now()
         connection.execute(
             """
-            INSERT INTO next_transcript_clean_drafts(
+            INSERT INTO next_transcript_run_clean_drafts(
                 job_id, owner_id, source_revision_id, clean_revision_id, status, reason, created_at
             ) VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
@@ -945,6 +1042,7 @@ class EditorRepository:
         groups: Sequence[GroupSnapshot],
         segments: Sequence[RevisionSegment],
         restored_from_id: str | None = None,
+        job_run_id: str | None = None,
     ) -> TranscriptRevision:
         groups = _validate_groups(groups)
         segments = _validate_revision_segments(segments, groups)
@@ -966,7 +1064,7 @@ class EditorRepository:
                 revision_id,
                 current.info.job_id,
                 self._owner_for_current(connection, current.info.id),
-                current.info.job_run_id,
+                job_run_id or current.info.job_run_id,
                 current.info.number + 1,
                 current.info.id,
                 origin.value,
@@ -1011,8 +1109,12 @@ class EditorRepository:
             cursor = connection.execute(
                 """
                 INSERT INTO next_revision_segments(
-                    revision_id, source_segment_id, ordinal, text, primary_group_id, requires_review
-                ) VALUES (?, ?, ?, ?, ?, ?)
+                    revision_id, source_segment_id, ordinal, text, primary_group_id,
+                    requires_review,
+                    start_ms, end_ms, raw_asr_segment_id, char_start, char_end,
+                    word_start_ordinal, word_end_ordinal, timing_source, assignment_method,
+                    speech_spans, turn_boundary_before
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     revision_id,
@@ -1021,6 +1123,12 @@ class EditorRepository:
                     segment.text,
                     segment.primary_group_id,
                     int(segment.requires_review),
+                    segment.start_ms, segment.end_ms, segment.raw_asr_segment_id,
+                    segment.char_start, segment.char_end,
+                    segment.word_start_ordinal, segment.word_end_ordinal,
+                    segment.timing_source, segment.assignment_method,
+                    json.dumps(segment.speech_spans) if segment.speech_spans is not None else None,
+                    segment.turn_boundary_before,
                 ),
             )
             segment_id = cursor.lastrowid
@@ -1080,8 +1188,12 @@ class EditorRepository:
             """
             SELECT * FROM next_transcript_revisions
             WHERE job_id = ? AND owner_id = ? AND origin = 'baseline'
+              AND job_run_id = (
+                  SELECT job_run_id FROM next_transcript_revisions
+                  WHERE job_id = ? AND owner_id = ? AND is_current = 1
+              )
             """,
-            (job_id, owner_id),
+            (job_id, owner_id, job_id, owner_id),
         ).fetchone()
         if row is None:
             raise KeyError("Исходная ревизия не найдена")
@@ -1183,6 +1295,9 @@ class EditorRepository:
                     ).fetchall()
                 ),
                 requires_review=bool(row["requires_review"]),
+                speech_spans=(tuple(tuple(span) for span in json.loads(row["speech_spans"]))
+                              if row["speech_spans"] is not None else None),
+                **{name: row[name] for name in _DERIVED_FIELDS if name != "speech_spans"},
             )
             for row in segment_rows
         )
@@ -1338,6 +1453,24 @@ def _replace_group(group: GroupSnapshot, update: GroupUpdate | None) -> GroupSna
     )
 
 
+def _with_manual_fragment_updates(
+    segment: RevisionSegment, texts: Mapping[str, str], speakers: Mapping[str, str | None],
+    boundaries: Mapping[str, str | None],
+) -> RevisionSegment:
+    source_id = segment.source_segment_id
+    group_id = speakers.get(source_id, segment.primary_group_id)
+    speaker_group_ids = segment.speaker_group_ids
+    if source_id in speakers:
+        speaker_group_ids = tuple(dict.fromkeys((*speaker_group_ids, group_id))) if group_id else ()
+    return replace(
+        segment, text=texts.get(source_id, segment.text), primary_group_id=group_id,
+        speaker_group_ids=speaker_group_ids,
+        assignment_method=("manual_speaker" if source_id in speakers and group_id
+                           else segment.assignment_method),
+        turn_boundary_before=boundaries.get(source_id, segment.turn_boundary_before),
+    )
+
+
 def _validate_groups(groups: Sequence[GroupSnapshot]) -> tuple[GroupSnapshot, ...]:
     normalized = tuple(groups)
     group_ids = tuple(group.speaker_group_id for group in normalized)
@@ -1387,6 +1520,7 @@ def _validate_revision_segments(
             primary_group_id=segment.primary_group_id,
             speaker_group_ids=segment.speaker_group_ids,
             requires_review=segment.requires_review,
+            **_derived_metadata(segment),
         )
         for segment in segments
     )
@@ -1402,7 +1536,6 @@ def _baseline_digest(
     """Создаёт стабильный digest без сериализации векторных или медиа-данных."""
 
     import hashlib
-    import json
 
     payload = {
         "job_run_id": job_run_id,
@@ -1425,6 +1558,11 @@ def _baseline_digest(
                 "primary": item.primary_group_id,
                 "groups": item.speaker_group_ids,
                 "requires_review": item.requires_review,
+                **({"derived": {
+                    name: value for name, value in _derived_metadata(item).items()
+                    if value is not None or name not in {"speech_spans", "turn_boundary_before"}
+                }}
+                   if item.raw_asr_segment_id is not None else {}),
             }
             for item in segments
         ],
@@ -1440,3 +1578,14 @@ def _required(value: str, field_name: str) -> None:
 
 def _utc_now() -> str:
     return datetime.now(UTC).isoformat()
+
+
+_DERIVED_FIELDS = (
+    "start_ms", "end_ms", "raw_asr_segment_id", "char_start", "char_end",
+    "word_start_ordinal", "word_end_ordinal", "timing_source", "assignment_method",
+    "speech_spans", "turn_boundary_before",
+)
+
+
+def _derived_metadata(segment: SourceSegmentSnapshot | RevisionSegment) -> dict:
+    return {name: getattr(segment, name) for name in _DERIVED_FIELDS}

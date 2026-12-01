@@ -203,7 +203,7 @@ def test_static_index_is_public_without_api_secrets(client: TestClient) -> None:
     assert 'data-view="profiles"' not in response.text
     assert 'id="profiles-view"' not in response.text
     assert 'id="download-text-button"' in response.text
-    assert 'id="edit-transcript-button" disabled>Редактировать транскрипцию' in response.text
+    assert 'id="edit-transcript-button" class="secondary" disabled>Редактировать' in response.text
     assert 'id="cancel-editor-button" class="secondary" hidden>Отменить' in response.text
     assert 'id="save-editor-button" hidden disabled>Сохранить правки' in response.text
     assert 'id="open-speakers-button"' in response.text
@@ -211,6 +211,8 @@ def test_static_index_is_public_without_api_secrets(client: TestClient) -> None:
     assert 'id="speaker-timeline-dialog"' in response.text
     assert 'id="clean-draft-button"' in response.text
     assert 'id="raw-draft-button"' in response.text
+    assert 'id="kimi-settings-form"' in response.text
+    assert 'id="kimi-api-key" type="password"' in response.text
     assert 'Изменить спикеров' in response.text
     assert 'Чистый черновик' in response.text
     assert 'Дословный оригинал' in response.text
@@ -244,16 +246,7 @@ def test_static_index_is_public_without_api_secrets(client: TestClient) -> None:
     assert "function setDraftMode" in script.text
     assert 'mode: "read"' in script.text
     assert 'editor.mode === "edit"' in script.text
-    assert 'gap < 0 || gap > 1500' in script.text
-    assert 'turn.groupId !== groupId || turn.separate || separate' in script.text
-    assert (
-        'formatTime(timing.start_ms) + "–" + formatTime(ending?.end_ms ?? timing.end_ms)'
-        in script.text
-    )
-    assert (
-        'const speaker = text("span", groupDisplayLabel(editor, currentTurn.groupId));'
-        in script.text
-    )
+    assert 'speaker.className = "turn-speaker"' in script.text
     assert 'if (editor.mode === "edit") {' in script.text
     assert 'selector.className = "turn-speaker-select"' in script.text
     assert 'function cancelTranscriptEditor()' in script.text

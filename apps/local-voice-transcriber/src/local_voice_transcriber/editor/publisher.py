@@ -3,15 +3,19 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from dataclasses import replace
+from pathlib import Path
 
 from ..cleaning import RuleBasedDeletionCleaner, TranscriptCleaner
-from ..diarization import AsrSegmentReference, DiarizationInterval, DiarizationMapper
+from ..diarization import DiarizationInterval
 from ..jobs.models import Job, JobRun
 from ..jobs.repository import JobRepository
 from ..voice.automatic_matching import AutomaticSpeakerGroupMatch
 from ..voice.models import VoiceMatchStatus
 from .models import GroupSnapshot, SourceSegmentSnapshot, TranscriptRevision
 from .repository import EditorRepository
+from .speech import SpeechEvidence, quiet_pcm_spans
+from .word_projection import AlignedSourceWord, project_word_utterances
 
 
 class AsrBaselinePublisher:
@@ -37,43 +41,38 @@ class AsrBaselinePublisher:
         *,
         diarization_intervals: tuple[DiarizationInterval, ...] = (),
         voice_matches: tuple[AutomaticSpeakerGroupMatch, ...] = (),
+        regular_diarization_intervals: tuple[DiarizationInterval, ...] = (),
+        normalized_wav_path: Path | None = None,
     ) -> TranscriptRevision:
         """Публикует baseline из ASR, групп диаризации и безопасных auto-assignment."""
 
         source_rows = self._jobs.source_segments(run.id)
-        mappings = DiarizationMapper().map(
-            (
-                AsrSegmentReference(
-                    segment_id=str(row["id"]),
-                    start_ms=int(row["start_ms"]),
-                    end_ms=int(row["end_ms"]),
-                )
-                for row in source_rows
-            ),
-            diarization_intervals,
+        words_by_segment: dict[str, list[AlignedSourceWord]] = {}
+        for row in self._jobs.source_words(run.id):
+            words_by_segment.setdefault(str(row["asr_segment_id"]), []).append(AlignedSourceWord(
+                ordinal=int(row["ordinal"]), text=str(row["text"]),
+                start_ms=int(row["start_ms"]), end_ms=int(row["end_ms"]),
+            ))
+        evidence = SpeechEvidence(
+            diarization_intervals, regular_diarization_intervals,
+            quiet_pcm_spans(normalized_wav_path) if normalized_wav_path is not None else (),
         )
-        mapping_by_segment = {item.asr_segment_id: item for item in mappings}
-        source_segments = tuple(
-            SourceSegmentSnapshot(
-                source_segment_id=str(row["id"]),
-                ordinal=int(row["ordinal"]),
-                text=str(row["raw_text"]),
-                primary_group_id=mapping_by_segment[str(row["id"])].primary_speaker_group_id,
-                speaker_group_ids=tuple(
-                    sorted(
-                        {
-                            link.speaker_group_id
-                            for link in mapping_by_segment[str(row["id"])].links
-                        }
-                    )
-                ),
-                requires_review=mapping_by_segment[str(row["id"])].requires_review,
+        projected: list[SourceSegmentSnapshot] = []
+        for row in source_rows:
+            fragments = project_word_utterances(
+                raw_asr_segment_id=str(row["id"]), text=str(row["raw_text"]),
+                start_ms=int(row["start_ms"]), end_ms=int(row["end_ms"]),
+                words=tuple(words_by_segment.get(str(row["id"]), ())),
+                speech_evidence=evidence,
             )
-            for row in source_rows
-        )
-        group_order = tuple(
-            dict.fromkeys(interval.speaker_group_id for interval in diarization_intervals)
-        )
+            for fragment in fragments:
+                if fragment.assignment_method != "no_speech" and fragment.text.strip():
+                    projected.append(replace(fragment, ordinal=len(projected)))
+        source_segments = tuple(projected)
+        group_order = tuple(dict.fromkeys(
+            interval.speaker_group_id
+            for interval in (*diarization_intervals, *regular_diarization_intervals)
+        ))
         matches_by_group = {item.speaker_group_id: item for item in voice_matches}
         groups = tuple(
             self._group_snapshot(
@@ -83,7 +82,7 @@ class AsrBaselinePublisher:
             )
             for index, group_id in enumerate(group_order, start=1)
         )
-        self._editor.create_baseline(
+        baseline = self._editor.create_baseline(
             owner_id=job.owner_id,
             job_id=job.id,
             job_run_id=run.id,
@@ -94,6 +93,7 @@ class AsrBaselinePublisher:
             owner_id=job.owner_id,
             job_id=job.id,
             cleaner=self._cleaner,
+            baseline_revision_id=baseline.info.id,
         ).revision
 
     def _group_snapshot(

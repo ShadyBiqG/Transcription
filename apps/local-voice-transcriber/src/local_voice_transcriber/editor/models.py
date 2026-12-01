@@ -34,6 +34,9 @@ class SourceSegmentSnapshot:
 
     ``speaker_group_ids`` содержит все группы из links диаризации. Они могут
     пересекаться по времени; это не повод отбрасывать связь из редактора.
+    Derived-отрезки сохраняют полуоткрытые char_start/char_end исходного текста
+    и включительные ordinal-границы исходных слов. Ручная правка текста меняет
+    снимок, но не эти ссылки на immutable ASR. У legacy-строк поля равны None.
     """
 
     source_segment_id: str
@@ -42,9 +45,21 @@ class SourceSegmentSnapshot:
     primary_group_id: str | None = None
     speaker_group_ids: tuple[str, ...] = ()
     requires_review: bool = False
+    start_ms: int | None = None
+    end_ms: int | None = None
+    raw_asr_segment_id: str | None = None
+    char_start: int | None = None
+    char_end: int | None = None
+    word_start_ordinal: int | None = None
+    word_end_ordinal: int | None = None
+    timing_source: str | None = None
+    assignment_method: str | None = None
+    speech_spans: tuple[tuple[int, int], ...] | None = None
+    turn_boundary_before: str | None = None
 
     def __post_init__(self) -> None:
         _required(self.source_segment_id, "Идентификатор исходного отрезка")
+        _validate_derived_metadata(self)
         if self.ordinal < 0:
             raise ValueError("Порядковый номер отрезка не может быть отрицательным")
         _ensure_unique(self.speaker_group_ids, "Идентификаторы групп отрезка")
@@ -109,9 +124,21 @@ class RevisionSegment:
     primary_group_id: str | None
     speaker_group_ids: tuple[str, ...]
     requires_review: bool
+    start_ms: int | None = None
+    end_ms: int | None = None
+    raw_asr_segment_id: str | None = None
+    char_start: int | None = None
+    char_end: int | None = None
+    word_start_ordinal: int | None = None
+    word_end_ordinal: int | None = None
+    timing_source: str | None = None
+    assignment_method: str | None = None
+    speech_spans: tuple[tuple[int, int], ...] | None = None
+    turn_boundary_before: str | None = None
 
     def __post_init__(self) -> None:
         _required(self.source_segment_id, "Идентификатор исходного отрезка")
+        _validate_derived_metadata(self)
         if self.ordinal < 0:
             raise ValueError("Порядковый номер отрезка не может быть отрицательным")
         _ensure_unique(self.speaker_group_ids, "Идентификаторы групп отрезка")
@@ -225,3 +252,37 @@ def display_speaker_label(label: str) -> str:
 
     match = re.fullmatch(r"\s*говорящий\s+(\d+)\s*", label, flags=re.IGNORECASE)
     return f"Спикер {match.group(1)}" if match else label
+
+
+def _validate_derived_metadata(segment: SourceSegmentSnapshot | RevisionSegment) -> None:
+    if segment.timing_source not in {None, "word_alignment", "asr_segment", "unavailable"}:
+        raise ValueError("Неизвестный источник временных меток")
+    if segment.assignment_method not in {
+        None, "word_overlap", "phrase_continuity", "segment_fallback", "unaligned_text",
+        "no_speech", "manual_speaker",
+    }:
+        raise ValueError("Неизвестный метод назначения спикера")
+    if segment.turn_boundary_before not in {None, "split", "join"}:
+        raise ValueError("Неизвестная правка границы реплики")
+    for first, last in (
+        (segment.start_ms, segment.end_ms), (segment.char_start, segment.char_end),
+        (segment.word_start_ordinal, segment.word_end_ordinal),
+    ):
+        if first is None and last is None:
+            continue
+        if (not isinstance(first, int) or isinstance(first, bool)
+                or not isinstance(last, int) or isinstance(last, bool)
+                or first < 0 or last < first):
+            raise ValueError("Некорректные границы derived-отрезка")
+    if segment.raw_asr_segment_id is not None:
+        _required(segment.raw_asr_segment_id, "Исходный ASR-отрезок")
+        if segment.char_start is None or segment.char_end is None:
+            raise ValueError("Derived-отрезок требует исходные символьные границы")
+    if segment.speech_spans:
+        if segment.start_ms is None or segment.end_ms is None:
+            raise ValueError("Речевая активность требует границы отрезка")
+        previous_end = segment.start_ms
+        for start, end in segment.speech_spans:
+            if not previous_end <= start < end <= segment.end_ms:
+                raise ValueError("Некорректные интервалы речевой активности")
+            previous_end = end
