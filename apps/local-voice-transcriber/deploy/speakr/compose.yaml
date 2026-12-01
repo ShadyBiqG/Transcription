@@ -1,0 +1,121 @@
+name: transcription-speakr-pilot
+
+services:
+  speakr:
+    image: transcription-speakr-voice-check:0.11.3-2
+    build:
+      context: ./speakr
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8020:8899"
+    environment:
+      ADMIN_USERNAME: admin
+      ADMIN_EMAIL: admin@example.com
+      ADMIN_PASSWORD: ${SPEAKR_PILOT_ADMIN_PASSWORD:?Use Start-SpeakrPilot.ps1}
+      SECRET_KEY: ${SPEAKR_PILOT_SESSION_KEY:?Use Start-SpeakrPilot.ps1}
+      ALLOW_REGISTRATION: "false"
+      ENABLE_INTERNAL_SHARING: "true"
+      USER_SEARCH_SCOPE: everyone
+      APP_BASE_URL: http://127.0.0.1:8020
+      TRUSTED_PROXY_HOPS: "0"
+      SQLALCHEMY_DATABASE_URI: postgresql://speakr:${SPEAKR_PILOT_DATABASE_PASSWORD:?Use Start-SpeakrPilot.ps1}@postgres:5432/speakr
+      ASR_BASE_URL: http://whisperx-asr:9000
+      ASR_RETURN_SPEAKER_EMBEDDINGS: "true"
+      TRANSCRIPTION_MODELS_AVAILABLE: "large-v3-turbo,gigaam-v3-e2e-ctc,gigaam-v3-e2e-ctc-nemotron,bond005/whisper-podlodka-turbo-ct2,gigaam-v4-rnnt,gigaam-v4-rnnt-nemotron"
+      TRANSCRIPTION_MODEL_LABELS: "Whisper large-v3-turbo,GigaAM v3 + pyannote,GigaAM v3 + Nemotron (число спикеров авто),Podlodka Turbo (русский),GigaAM v4 RNN-T + pyannote,GigaAM v4 RNN-T + Nemotron (число спикеров авто)"
+      DEFAULT_UI_LANGUAGE: ru
+      DEFAULT_TRANSCRIPTION_LANGUAGE: ru
+      DEFAULT_OUTPUT_LANGUAGE: ru
+      ENABLE_INQUIRE_MODE: "true"
+      EMBEDDING_MODEL: sentence-transformers/paraphrase-multilingual-MiniLM-L12-v2
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      DEFAULT_AUTO_SUMMARIZATION: "false"
+      TEXT_MODEL_BASE_URL: ${SPEAKR_PILOT_TEXT_URL:-http://127.0.0.1:1/v1}
+      TEXT_MODEL_NAME: ${SPEAKR_PILOT_TEXT_MODEL:-disabled}
+      TEXT_MODEL_API_KEY: ${SPEAKR_PILOT_TEXT_KEY:-disabled}
+      ENABLE_INQUIRE_AGENT: ${SPEAKR_PILOT_INQUIRE_AGENT:-false}
+    volumes:
+      - speakr-postgres-uploads:/data/uploads
+      - speakr-instance:/data/instance
+    depends_on:
+      postgres:
+        condition: service_healthy
+      whisperx-asr:
+        condition: service_started
+    cpus: 4
+    mem_limit: 6g
+
+  whisperx-asr:
+    image: transcription-speakr-whisperx-gigaam:0.5.0-3
+    build:
+      context: ./asr
+    restart: unless-stopped
+    environment:
+      DEVICE: cpu
+      ALIGN_DEVICE: cpu
+      COMPUTE_TYPE: int8
+      BATCH_SIZE: "2"
+      OMP_NUM_THREADS: "8"
+      MKL_NUM_THREADS: "8"
+      SERVE_MODE: simple
+      DEFAULT_MODEL: large-v3-turbo
+      ALLOWED_MODELS: "large-v3-turbo,gigaam-v3-e2e-ctc,gigaam-v3-e2e-ctc-nemotron,bond005/whisper-podlodka-turbo-ct2,gigaam-v4-rnnt,gigaam-v4-rnnt-nemotron"
+      MAX_LOADED_MODELS: "1"
+      HF_TOKEN: ${SPEAKR_PILOT_HF_TOKEN:-}
+      CACHE_DIR: /.cache
+      HF_HOME: /.cache
+      NLTK_DATA: /.cache/nltk_data
+      HF_HUB_DISABLE_TELEMETRY: "1"
+      PYANNOTE_METRICS_ENABLED: "0"
+    volumes:
+      - whisperx-cache:/.cache
+      - type: bind
+        source: ${SPEAKR_PILOT_MODELS_ROOT:-E:/TranscriptionData/models}/diarization/nemotron-3-f667ed73-cpu-0.2.0
+        target: /nemotron-model
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SPEAKR_PILOT_MODELS_ROOT:-E:/TranscriptionData/models}/asr/gigaam-v3-e2e-ctc-322c3b29
+        target: /gigaam-models/asr/gigaam-v3-e2e-ctc-322c3b29
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SPEAKR_PILOT_MODELS_ROOT:-E:/TranscriptionData/models}/asr/gigaam-v4-rnnt-e9bbf2e7
+        target: /gigaam-models/asr/gigaam-v4-rnnt-e9bbf2e7
+        read_only: true
+        bind:
+          create_host_path: false
+      - type: bind
+        source: ${SPEAKR_PILOT_MODELS_ROOT:-E:/TranscriptionData/models}/vad/silero-v6-b3e3ee3c
+        target: /gigaam-models/vad/silero-v6-b3e3ee3c
+        read_only: true
+        bind:
+          create_host_path: false
+    cpus: 12
+    mem_limit: 16g
+
+  postgres:
+    image: postgres:17.12-bookworm@sha256:837bed18782820fe967067cb5328b02b0d9992c1be9a37ee0c9c492cfc03af3b
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: speakr
+      POSTGRES_USER: speakr
+      POSTGRES_PASSWORD: ${SPEAKR_PILOT_DATABASE_PASSWORD:?Use Start-SpeakrPilot.ps1}
+      POSTGRES_INITDB_ARGS: --locale=C.UTF-8 --encoding=UTF8
+    volumes:
+      - speakr-postgres:/var/lib/postgresql/data
+    healthcheck:
+      test: [CMD, pg_isready, -U, speakr, -d, speakr]
+      interval: 5s
+      timeout: 3s
+      retries: 12
+    cpus: 2
+    mem_limit: 2g
+
+volumes:
+  speakr-postgres-uploads:
+  speakr-instance:
+  speakr-postgres:
+  whisperx-cache:

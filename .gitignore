@@ -25,3 +25,5 @@ specs/
 AGENTS.md
 CLAUDE.md
 .claude/
+
+/.openviking/config.local.json
